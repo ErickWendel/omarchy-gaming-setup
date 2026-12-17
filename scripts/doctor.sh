@@ -66,6 +66,7 @@ component Delta "$repo_dir/scripts/delta.sh" check
 component "G29 wheel" "$repo_dir/components/g29/g29.sh" check
 component "G923 wheel" "$repo_dir/components/g923/g923.sh" check
 component Handbrake "$repo_dir/components/handbrake/handbrake.sh" check
+component Keyboard "$repo_dir/components/keyboard/keyboard.sh" check
 component "Hyprland and Steam" hyprland_check
 component "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" check
 component "Steam helper" "$repo_dir/components/steam/helper.sh" check
