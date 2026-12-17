@@ -211,4 +211,77 @@ grep -qx 'auth include system-login' "$pam" || fail "uninstall removed the origi
 [[ ! -e $theme && ! -e $root/etc/sddm.conf.d/zz-omarchy-gaming-theme.conf ]] || fail "uninstall left the theme"
 grep -q "setfacl -R -P -x u:guest -- $steam" "$state/acl" || fail "uninstall left ACLs"
 grep -qx guest "$state/passwd" || fail "uninstall deleted the account"
+
+# greetd (Omarchy 4.6+) on a machine whose only Steam library is the Steam
+# folder: the guest's login goes through greetd's PAM service, the login
+# screen is Omarchy's greeter with greeter.qml swapped, and only Steam's
+# compatdata gets a private copy.
+root="$test_root/groot"
+export STEAM_GUEST_ROOT=$root STEAM_LIBRARY=/home/owner/.local/share/Steam GAMES_DIR=
+rm -f "$state/passwd" "$state/groups.guest" "$state/acl" "$state/log"
+gsteam="$root/home/owner/.local/share/Steam"
+splash="$root/usr/share/omarchy/default/splash"
+mkdir -p "$gsteam/steamapps/common/Game" "$gsteam/steamapps/compatdata/1091500/pfx" "$root/home/guest" \
+  "$root/etc/pam.d" "$root/etc/greetd" "$root/usr/lib/pam.d" "$splash/ui"
+printf '%s\n' 'session optional pam_systemd.so' >"$root/usr/lib/pam.d/systemd-user"
+printf '%s\n' '[general]' 'service = "omarchy-login"' '' '[default_session]' \
+  'command = "/usr/share/omarchy/default/splash/greeter owner"' 'user = "greeter"' '' \
+  '[initial_session]' 'command = "/usr/share/omarchy/default/splash/login-session"' 'user = "owner"' \
+  >"$root/etc/greetd/config.toml"
+printf '%s\n' '#%PAM-1.0' 'auth      include                     greetd' 'session   include                     greetd' \
+  >"$root/etc/pam.d/omarchy-login"
+printf '%s\n' '#!/bin/bash' 'user=${1:-}' 'export OMARCHY_GREETER_USER=$user' \
+  'exec systemd-cat --identifier=omarchy-greeter Hyprland --config /usr/share/omarchy/default/splash/greeter.lua' \
+  >"$splash/greeter"
+printf '%s\n' 'hl.on("hyprland.start", function()' \
+  '  hl.exec_cmd("quickshell --path /usr/share/omarchy/default/splash/ui/greeter.qml; hyprctl dispatch '"'"'hl.dsp.exit()'"'"'")' \
+  'end)' >"$splash/greeter.lua"
+for qml in greeter Splash Password; do : >"$splash/ui/$qml.qml"; done
+
+output=$(run check) && fail "greetd: check passed before installation"
+grep -q 'login screen' <<<"$output" || fail "greetd: missing login screen not reported"
+output=$(run install) || fail "greetd install failed: $output"
+gpam="$root/etc/pam.d/omarchy-login"
+[[ $(grep -m1 '^auth' "$gpam") == 'auth       sufficient  pam_succeed_if.so user ingroup steam-only quiet' ]] \
+  || fail "greetd: passwordless auth line not first in omarchy-login"
+grep -qx 'session    optional    pam_namespace.so mount_private' "$gpam" \
+  && grep -q 'pam_exec.so quiet /usr/local/lib/omarchy-gaming-setup/omarchy-steam-guest-view' "$gpam" \
+  || fail "greetd: shared Steam view not in omarchy-login"
+[[ ! -e $root/etc/pam.d/sddm && ! -e $root/usr/share/sddm ]] || fail "greetd: SDDM files written"
+grep -qx 'command = "/usr/local/share/omarchy-gaming-setup/greeter/greeter owner"' "$root/etc/greetd/config.toml" \
+  || fail "greetd: login screen not switched: $(grep command "$root/etc/greetd/config.toml")"
+grep -qx 'command = "/usr/share/omarchy/default/splash/login-session"' "$root/etc/greetd/config.toml" \
+  || fail "greetd: autologin session changed"
+gdir="$root/usr/local/share/omarchy-gaming-setup/greeter"
+grep -qx 'export OMARCHY_GREETER_GUEST=guest' "$gdir/greeter" || fail "greetd: greeter does not name the guest"
+grep -q -- '--config /usr/local/share/omarchy-gaming-setup/greeter/greeter.lua$' "$gdir/greeter" \
+  || fail "greetd: greeter does not run our Hyprland config"
+[[ $(head -n1 "$gdir/greeter") == '#!/bin/bash' && -x $gdir/greeter ]] || fail "greetd: greeter lost its shebang or mode"
+grep -q 'quickshell --path /usr/local/share/omarchy-gaming-setup/greeter/ui/greeter.qml;' "$gdir/greeter.lua" \
+  || fail "greetd: greeter.lua does not run our greeter.qml"
+cmp -s "$component/greeter/greeter.qml" "$gdir/ui/greeter.qml" || fail "greetd: greeter.qml not installed"
+[[ $(readlink "$gdir/ui/Splash.qml") == /usr/share/omarchy/default/splash/ui/Splash.qml ]] \
+  || fail "greetd: Omarchy's Splash.qml not linked"
+grep -qx '/home/owner/.local/share/Steam/steamapps/compatdata /home/.steam-guest-compatdata/ user ~guest' \
+  "$root/etc/security/namespace.d/omarchy-steam-guest.conf" || fail "greetd: namespace line wrong for one library"
+[[ -d $root/home/.steam-guest-compatdata/guest/1091500/pfx ]] || fail "greetd: prefix not copied"
+[[ ! -e $root/home/owner/.local/share/.steam-guest-compatdata ]] || fail "greetd: instances made inside the owner's home"
+[[ $(grep -c -- ' -d -m ' "$state/acl") == 1 ]] || fail "greetd: Steam folder not walked exactly once"
+output=$(run check) || fail "greetd: check failed after install: $output"
+run install >/dev/null
+[[ $(grep -c pam_succeed_if "$gpam") == 1 && $(grep -c pam_exec "$gpam") == 1 ]] || fail "greetd: reinstall duplicated pam lines"
+[[ $(grep -c 'OMARCHY_GREETER_GUEST' "$gdir/greeter") == 1 ]] || fail "greetd: reinstall duplicated the guest line"
+# omarchy-system-login rewrites greetd's config with Omarchy's greeter.
+sed -i 's|/usr/local/share/omarchy-gaming-setup/greeter/greeter|/usr/share/omarchy/default/splash/greeter|' \
+  "$root/etc/greetd/config.toml"
+output=$(run check) && fail "greetd: check missed a rewritten greetd config"
+run install >/dev/null
+grep -q 'omarchy-gaming-setup/greeter/greeter owner' "$root/etc/greetd/config.toml" || fail "greetd: install did not restore the greeter"
+run uninstall >/dev/null
+grep -qx 'command = "/usr/share/omarchy/default/splash/greeter owner"' "$root/etc/greetd/config.toml" \
+  || fail "greetd: uninstall did not restore Omarchy's greeter"
+[[ ! -e $gdir ]] || fail "greetd: uninstall left the greeter"
+grep -q 'pam_succeed_if\|pam_exec\|pam_namespace' "$gpam" && fail "greetd: uninstall left pam lines"
+grep -qx 'auth      include                     greetd' "$gpam" || fail "greetd: uninstall removed greetd's auth line"
+
 echo "steam-guest tests passed"
