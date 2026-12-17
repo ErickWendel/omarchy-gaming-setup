@@ -48,6 +48,19 @@ GAMES = {
         width_template='<ResolutionWidth value="{}"/>',
         height_template='<ResolutionHeight value="{}"/>',
     ),
+    # Cyberpunk keeps one "WIDTHxHEIGHT" string in UserSettings.json; each
+    # pattern captures the text around the number it replaces.
+    "1091500": GameConfig(
+        name="Cyberpunk 2077",
+        prefix_path=(
+            "drive_c/users/steamuser/AppData/Local/CD Projekt Red/"
+            "Cyberpunk 2077/UserSettings.json"
+        ),
+        width_pattern=r'("name": "Resolution",[^}]*?"value": ")\d+(?=x\d+")',
+        height_pattern=r'("name": "Resolution",[^}]*?"value": "\d+x)\d+(?=")',
+        width_template=r"\g<1>{}",
+        height_template=r"\g<1>{}",
+    ),
 }
 
 

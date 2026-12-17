@@ -36,6 +36,19 @@ def with_wrapper(options: str, wrapper: str) -> str:
     return f"{wrapper} %command% {options}".rstrip()
 
 
+# Game arguments some managed games also need after %command%.
+# Cyberpunk 2077: go straight to the game instead of CD Projekt's REDlauncher,
+# a Qt window that runs badly under Proton and needs a click every launch.
+GAME_ARGUMENTS = {"1091500": "--launcher-skip"}
+
+
+def with_arguments(options: str, arguments: str) -> str:
+    """Return launch options that pass ``arguments`` to the game once."""
+    if not arguments or arguments in options.split():
+        return options
+    return f"{options} {arguments}"
+
+
 def configure(localconfig: dict, wrapper: str, appids) -> list[str]:
     apps = (
         localconfig.setdefault("UserLocalConfigStore", {})
@@ -48,7 +61,7 @@ def configure(localconfig: dict, wrapper: str, appids) -> list[str]:
     for appid in appids:
         app = apps.setdefault(appid, {})
         current = app.get("LaunchOptions", "")
-        updated = with_wrapper(current, wrapper)
+        updated = with_arguments(with_wrapper(current, wrapper), GAME_ARGUMENTS.get(appid, ""))
         if updated != current:
             app["LaunchOptions"] = updated
             changed.append(appid)

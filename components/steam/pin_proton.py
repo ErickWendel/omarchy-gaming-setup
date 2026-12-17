@@ -25,8 +25,8 @@ SPEC = importlib.util.spec_from_file_location("configure_steam", EDITOR_PATH)
 EDITOR = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(EDITOR)
 
-# Mortal Kombat 1, Forza Horizon 5
-DEFAULT_APPIDS = ["1971870", "1551360"]
+# Mortal Kombat 1, Forza Horizon 5, Cyberpunk 2077
+DEFAULT_APPIDS = ["1971870", "1551360", "1091500"]
 
 
 def main() -> int:
