@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# pam_exec hook, run as root when a steam-only account logs in through SDDM,
+# pam_exec hook, run as root when a steam-only account logs in through the
+# login screen (SDDM, or greetd's omarchy-login service),
 # inside the private mount namespace pam_namespace created for the session.
 #
 # The guest uses the owner's Steam install as it is: same login, settings,
@@ -9,7 +10,7 @@
 # in STEAM_SHARED_RO_PATHS, with its own copy of the shortcuts' Proton
 # prefixes mounted over Steam's steamapps/compatdata.
 #
-# It runs for SDDM's session and for the guest's systemd user manager
+# It runs for the login screen's session and for the guest's systemd user manager
 # (/etc/pam.d/systemd-user), which starts autostarted apps and user services.
 set -uo pipefail
 
@@ -43,7 +44,7 @@ grant() {
     \( -type d ! -perm -g=rwx -o -type f ! -perm -g=rw \) -print0 |
     xargs -0r setfacl -P -m "u:$user:rwX,u:$owner:rwX" -- 2>/dev/null
 }
-# Once per login: the SDDM session opens first.
+# Once per login: the login screen's session opens first.
 if [[ ${PAM_SERVICE:-} != systemd-user ]]; then
 grant "$home/.local/share/Steam"
 # The game disks are large; finish their pass in the background.

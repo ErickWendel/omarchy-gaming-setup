@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Steam-only guest account: install|check|dry-run|uninstall. Run as the owner
-# of the Steam install; install and uninstall use sudo.
+# Steam guest account: install|check|dry-run|uninstall. Run as the owner of
+# the Steam install; install and uninstall use sudo.
 #
-# The account (STEAM_GUEST_USER, default guest) has no sudo, no desktop and no
-# SSH: every login runs Steam's gamepad UI in a locked-down Hyprland, and quitting Steam
-# logs out. It runs the owner's Steam install as it is (login, settings,
-# launch options, shortcuts, Protons), sees nothing else of the owner's home,
-# and has its own copies of the Proton prefixes. check and dry-run change
-# nothing.
+# The account (STEAM_GUEST_USER, default guest) has no password, sudo or SSH,
+# and an Omarchy desktop of its own that opens Steam's gamepad UI at login. It
+# runs the owner's Steam install as it is (login, settings, launch options,
+# shortcuts, Protons), sees nothing else of the owner's home, and has its own
+# copies of the Proton prefixes. Works with SDDM (older Omarchy installs) or
+# greetd (Omarchy 4.6 and later). check and dry-run change nothing.
 set -uo pipefail
 
 component_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -17,7 +17,7 @@ group=steam-only
 owner=${USER:?}
 owner_home=${HOME:?}
 library=${STEAM_LIBRARY:-/wdblack_4TB/SteamLibrary}
-games=${GAMES_DIR:-/wdblack_4TB/Games}
+games=${GAMES_DIR-/wdblack_4TB/Games}
 output=${STEAM_SESSION_OUTPUT:-}
 client_args=${STEAM_CLIENT_ARGS:-}
 # 1: turn Omarchy's autologin off so the boot shows the user list.
@@ -62,7 +62,28 @@ theme_src=$component_dir/sddm-theme
 theme_dst=$root/usr/share/sddm/themes/omarchy-gaming
 theme_base=$root/usr/share/sddm/themes/omarchy
 theme_conf_dst=$root/etc/sddm.conf.d/zz-omarchy-gaming-theme.conf
-pam_file=$root/etc/pam.d/sddm
+# greetd: Omarchy's login screen (default/splash) signs in one user; ours,
+# the same with greeter.qml swapped, switches to the guest with Esc.
+greetd_conf=$root/etc/greetd/config.toml
+splash=/usr/share/omarchy/default/splash
+greeter_dir=/usr/local/share/omarchy-gaming-setup/greeter
+greeter_qml_src=$component_dir/greeter/greeter.qml
+# The login manager decides which PAM service checks the login screen's logins.
+if [[ -f $root/etc/pam.d/sddm ]]; then
+  login_manager=sddm
+  pam_file=$root/etc/pam.d/sddm
+elif [[ -f $greetd_conf ]]; then
+  login_manager=greetd
+  # [general] service, which Omarchy sets to omarchy-login; greetd's default.
+  greetd_service=$(sed -n 's/^service[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$greetd_conf" | head -n1)
+  pam_file=$root/etc/pam.d/${greetd_service:-greetd}
+else
+  login_manager=
+  pam_file=$root/etc/pam.d/sddm
+fi
+# A machine with one Steam library has it in the Steam folder itself; its
+# compatdata is then Steam's, and only that one needs a private copy.
+[[ ${library%/} == "$steam" ]] && shared_library=1 || shared_library=0
 # pam_namespace unshares the session's mounts (and swaps the library's
 # compatdata); the view hook then mounts the shared Steam inside it.
 pam_namespace_line='session    optional    pam_namespace.so mount_private'
@@ -101,7 +122,11 @@ namespace_text() {
   printf '# Managed by omarchy-gaming-setup (components/steam-guest).\n'
   printf '# Give %s a private steamapps/compatdata: Wine refuses prefixes owned by\n' "$guest"
   printf '# another user, and the shared library'"'"'s prefixes belong to its owner.\n'
-  printf '%s %s/ user ~%s\n' "$library_compat" "$library_instances" "$guest"
+  if ((shared_library)); then
+    printf '%s %s/ user ~%s\n' "$steam_compat" "$home_instances" "$guest"
+  else
+    printf '%s %s/ user ~%s\n' "$library_compat" "$library_instances" "$guest"
+  fi
 }
 theme_conf_text() {
   printf '# Managed by omarchy-gaming-setup (components/steam-guest): Omarchy theme\n'
@@ -128,9 +153,79 @@ install_theme() {
   done
   install_text 644 "$(theme_conf_text)" "$theme_conf_dst"
 }
+# Omarchy's greeter script and Hyprland config with our paths swapped in; empty
+# when Omarchy's no longer has the line to swap (check and install say so).
+greeter_text() {
+  local from="--config $splash/greeter.lua" to="--config $greeter_dir/greeter.lua" text
+  text=$(<"$root$splash/greeter") 2>/dev/null || return 1
+  [[ $text == *"$from"* ]] || return 1
+  text=${text//"$from"/"$to"}
+  printf '%s\n' "${text%%$'\n'*}"
+  printf '# Managed by omarchy-gaming-setup (components/steam-guest): Omarchy'"'"'s\n'
+  printf '# %s/greeter, running the copy of greeter.qml that also signs in %s.\n' "$splash" "$guest"
+  printf 'export OMARCHY_GREETER_GUEST=%q\n' "$guest"
+  printf '%s\n' "${text#*$'\n'}"
+}
+greeter_lua_text() {
+  local from="$splash/ui/greeter.qml" to="$greeter_dir/ui/greeter.qml" text
+  text=$(<"$root$splash/greeter.lua") 2>/dev/null || return 1
+  [[ $text == *"$from"* ]] || return 1
+  printf -- '-- Managed by omarchy-gaming-setup (components/steam-guest): Omarchy'"'"'s\n'
+  printf -- '-- %s/greeter.lua, running the guest-aware greeter.qml.\n' "$splash"
+  printf '%s\n' "${text//"$from"/"$to"}"
+}
+# greetd's login screen line, as omarchy-system-login writes it, and ours.
+greetd_ours() { grep -Eq "^command = \"$greeter_dir/greeter( [^\"]*)?\"\$" "$greetd_conf" 2>/dev/null; }
+greeter_current() {
+  local text file name
+  text=$(greeter_text) && same_text "$text" "$root$greeter_dir/greeter" || return 1
+  text=$(greeter_lua_text) && same_text "$text" "$root$greeter_dir/greeter.lua" || return 1
+  same "$greeter_qml_src" "$root$greeter_dir/ui/greeter.qml" || return 1
+  for file in "$root$splash"/ui/*.qml; do
+    name=${file##*/}
+    [[ $name == greeter.qml ]] && continue
+    [[ $(readlink -- "$root$greeter_dir/ui/$name") == "$splash/ui/$name" ]] || return 1
+  done
+  greetd_ours
+}
+install_greeter() {
+  local text file name
+  text=$(greeter_text) || die "Omarchy's $splash/greeter no longer runs $splash/greeter.lua; update components/steam-guest"
+  install_text 755 "$text" "$root$greeter_dir/greeter"
+  text=$(greeter_lua_text) || die "Omarchy's $splash/greeter.lua no longer runs ui/greeter.qml; update components/steam-guest"
+  install_text 644 "$text" "$root$greeter_dir/greeter.lua"
+  install_file 644 "$greeter_qml_src" "$root$greeter_dir/ui/greeter.qml"
+  # QML finds Splash, Password and the rest in greeter.qml's own folder.
+  for file in "$root$splash"/ui/*.qml; do
+    name=${file##*/}
+    [[ $name == greeter.qml ]] && continue
+    [[ $(readlink -- "$root$greeter_dir/ui/$name") == "$splash/ui/$name" ]] && continue
+    $sudo_cmd ln -sfn -- "$splash/ui/$name" "$root$greeter_dir/ui/$name" || die "cannot link $name into $greeter_dir/ui"
+  done
+  greetd_ours && return 0
+  grep -Eq "^command = \"$splash/greeter( [^\"]*)?\"\$" "$greetd_conf" ||
+    die "${greetd_conf#"$root"} does not run Omarchy's $splash/greeter; set its [default_session] command to $greeter_dir/greeter"
+  $sudo_cmd sed -Ei "s#^command = \"$splash/greeter( |\")#command = \"$greeter_dir/greeter\\1#" "$greetd_conf" ||
+    die "cannot edit ${greetd_conf#"$root"}"
+  say "Login screen now runs $greeter_dir/greeter (${greetd_conf#"$root"}); reboot for greetd to read it"
+}
+uninstall_greeter() {
+  [[ ! -d $root$greeter_dir ]] || $sudo_cmd rm -r -- "$root$greeter_dir" || die "cannot remove $greeter_dir"
+  greetd_ours || return 0
+  $sudo_cmd sed -Ei "s#^command = \"$greeter_dir/greeter( |\")#command = \"$splash/greeter\\1#" "$greetd_conf" ||
+    die "cannot edit ${greetd_conf#"$root"}"
+  say "Login screen back to Omarchy's $splash/greeter (reboot to apply)"
+}
+
 sshd_text() {
   printf '# Managed by omarchy-gaming-setup: Steam-only accounts get no shell.\n'
   printf 'DenyGroups %s\n' "$group"
+}
+# The trees both accounts share: Steam, a separate library, other games.
+shared_trees() {
+  printf '%s\n' "$steam"
+  ((shared_library)) || printf '%s\n' "$library"
+  [[ -z $games ]] || printf '%s\n' "$games"
 }
 user_groups() { id -nG "$guest" 2>/dev/null | tr ' ' '\n'; }
 has_acl() { getfacl -pE -- "$1" 2>/dev/null | grep -Fxq "$2"; }
@@ -141,15 +236,26 @@ dry_run() {
   say "Install the guest desktop session wrapper: ${session_dst#"$root"} (Omarchy desktop, Steam Big Picture at login)"
   say "Force $group members into it at every login: ${profile_dst#"$root"}"
   say "Share $steam with $guest: ${view_dst#"$root"} via pam_exec, $guest_home/.local/share/Steam symlink"
-  say "Private Proton prefixes, first copied from $owner's: $library_instances/$guest, $home_instances/$guest"
+  if ((shared_library)); then
+    say "Private Proton prefixes, first copied from $owner's: $home_instances/$guest"
+  else
+    say "Private Proton prefixes, first copied from $owner's: $library_instances/$guest, $home_instances/$guest"
+  fi
   say "Block SSH for $group: ${sshd_dst#"$root"}"
+  if [[ $login_manager == greetd ]]; then
+    say "Passwordless login for $group in ${pam_file#"$root"} (greetd's PAM service)"
+    say "Login screen that can pick $guest (Esc): $greeter_dir, run from ${greetd_conf#"$root"}"
+    say "Keep Omarchy's autologin; logging out shows the login screen (STEAM_GUEST_LOGIN_AT_BOOT is SDDM-only)"
+    say "Grant $guest and $owner read/write ACLs on $(shared_trees | paste -sd' ') (except compatdata)"
+    return 0
+  fi
   say "Login screen user switcher: ${theme_dst#"$root"} via ${theme_conf_dst#"$root"}"
   if [[ $login_at_boot == 1 ]]; then
     say "Turn off autologin so boot shows the user list (STEAM_GUEST_LOGIN_AT_BOOT=1)"
   else
     say "Keep Omarchy's autologin; logging out shows the user list (STEAM_GUEST_LOGIN_AT_BOOT=1 shows it at boot)"
   fi
-  say "Grant $guest and $owner read/write ACLs on $steam, $library and $games (except compatdata)"
+  say "Grant $guest and $owner read/write ACLs on $(shared_trees | paste -sd' ') (except compatdata)"
 }
 
 # Named-user ACLs for both accounts on every file and directory of a tree,
@@ -281,7 +387,8 @@ install_component() {
   command -v steam >/dev/null 2>&1 || die "steam is required"
   [[ -d $root$steam && ! -L $root$steam ]] || die "no Steam install at $steam"
   [[ -d $root$library/steamapps/common ]] || die "Steam library not found: $library"
-  [[ -f $pam_file ]] || die "missing $pam_file (is SDDM the login manager?)"
+  [[ -n $login_manager ]] || die "no SDDM or greetd login manager found (no /etc/pam.d/sddm or /etc/greetd/config.toml)"
+  [[ -f $pam_file ]] || die "missing $pam_file (greetd's PAM service)"
 
   getent group "$group" >/dev/null || { $sudo_cmd groupadd --system "$group" || die "cannot create group $group"; }
   if ! getent passwd "$guest" >/dev/null; then
@@ -305,7 +412,7 @@ install_component() {
   for legacy in "${legacy_files[@]}"; do [[ ! -e $legacy ]] || $sudo_cmd rm -f -- "$legacy"; done
   for legacy in "${legacy_dirs[@]}"; do [[ ! -d $legacy ]] || $sudo_cmd rm -r -- "$legacy"; done
 
-  seed_prefixes "$library_compat" "$library_instances"
+  ((shared_library)) || seed_prefixes "$library_compat" "$library_instances"
   seed_prefixes "$steam_compat" "$home_instances"
 
   # The guest's Steam is the owner's: ~/.local/share/Steam points at it.
@@ -339,7 +446,7 @@ install_component() {
     say "No ${lock_pam_file#"$root"}; $guest may not be able to unlock an idle lock screen"
   fi
   $sudo_cmd passwd -l "$guest" >/dev/null || die "cannot lock $guest's password"
-  install_theme
+  if [[ $login_manager == greetd ]]; then install_greeter; else install_theme; fi
 
   if [[ -d $root/etc/ssh/sshd_config.d ]] && ! same_text "$(sshd_text)" "$sshd_dst"; then
     install_text 644 "$(sshd_text)" "$sshd_dst"
@@ -349,10 +456,14 @@ install_component() {
     fi
   fi
 
-  grant_tree "$library"
-  grant_tree "$steam"
-  grant_tree "$games"
-  say "Log out, then pick $guest on the login screen and press Enter (no password)."
+  local tree trees
+  mapfile -t trees < <(shared_trees)
+  for tree in "${trees[@]}"; do grant_tree "$tree"; done
+  if [[ $login_manager == greetd ]]; then
+    say "After a reboot, log out, press Esc on the login screen until it says Steam guest, and press Enter (no password)."
+  else
+    say "Log out, then pick $guest on the login screen and press Enter (no password)."
+  fi
 }
 
 uninstall_component() {
@@ -364,6 +475,7 @@ uninstall_component() {
     $sudo_cmd sed -i "\\|^${pam_auth_line}\$|d" "$lock_pam_file" || die "cannot edit $lock_pam_file"
   fi
   [[ ! -d $theme_dst ]] || $sudo_cmd rm -r -- "$theme_dst" || die "cannot remove $theme_dst"
+  [[ $login_manager != greetd ]] || uninstall_greeter
   # Ours only while it is the generated copy; otherwise just drop our lines.
   if [[ -f $user_pam_file && -r $user_pam_base ]] && same_text "$(user_pam_text)" "$user_pam_file"; then
     $sudo_cmd rm -f -- "$user_pam_file" || die "cannot remove $user_pam_file"
@@ -386,7 +498,11 @@ uninstall_component() {
     done
   fi
   say "Removed the guest session wrapper and $guest's access to $owner's Steam."
-  say "The account and its prefixes remain: sudo userdel -r $guest; sudo rm -r $library_instances $home_instances"
+  if ((shared_library)); then
+    say "The account and its prefixes remain: sudo userdel -r $guest; sudo rm -r $home_instances"
+  else
+    say "The account and its prefixes remain: sudo userdel -r $guest; sudo rm -r $library_instances $home_instances"
+  fi
 }
 
 check_component() {
@@ -415,7 +531,7 @@ check_component() {
       || fail "passwordless unlock missing from ${lock_pam_file#"$root"} (omarchy-apply-lock rewrites it; rerun install)"
   fi
   same_text "$(namespace_text)" "$namespace_dst" \
-    && [[ $(stat -c %a:%U "$root$library_instances" 2>/dev/null) == 0:root ]] \
+    && { ((shared_library)) || [[ $(stat -c %a:%U "$root$library_instances" 2>/dev/null) == 0:root ]]; } \
     && [[ $(stat -c %a:%U "$root$home_instances" 2>/dev/null) == 0:root ]] \
     && ok "private Proton prefixes configured" || fail "private Proton prefixes not configured"
   if [[ -r $user_pam_base ]]; then
@@ -429,13 +545,18 @@ check_component() {
   else
     fail "$guest_home/.local/share/Steam does not point at $steam"
   fi
-  if [[ -d $theme_base ]]; then
+  if [[ $login_manager == greetd ]]; then
+    greeter_current && ok "login screen can pick $guest (Esc)" \
+      || fail "guest-aware login screen missing, outdated or not in ${greetd_conf#"$root"} (omarchy-system-login rewrites it; rerun install)"
+  elif [[ -d $theme_base ]]; then
     theme_current && ok "login screen can pick $guest" || fail "user switcher theme missing or outdated: ${theme_dst#"$root"}"
   fi
   if [[ -d $root/etc/ssh/sshd_config.d ]]; then
     same_text "$(sshd_text)" "$sshd_dst" && ok "SSH denied to $group" || fail "SSH not denied to $group"
   fi
-  for tree in "$steam" "$library" "$games"; do
+  local trees
+  mapfile -t trees < <(shared_trees)
+  for tree in "${trees[@]}"; do
     [[ -d $root$tree ]] || continue
     granted "$tree" && ok "$guest can use $tree" || fail "$guest has no ACLs on $tree"
   done
