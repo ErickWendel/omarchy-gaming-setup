@@ -84,7 +84,10 @@ def ensure_block(lines: list[str], parent: list[str], name: str) -> None:
 
 def configure(path: Path, block: list[str], values: dict[str, str]) -> bool:
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    ensure_block(lines, block[:-1], block[-1])
+    # Create any missing level below the root: a fresh Steam install has no
+    # CompatToolMapping until a game gets a Proton override.
+    for depth in range(1, len(block)):
+        ensure_block(lines, block[:depth], block[depth])
     changed = False
     for key, value in values.items():
         changed |= set_value(lines, block, key, value)

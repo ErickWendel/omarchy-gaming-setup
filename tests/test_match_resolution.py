@@ -86,6 +86,51 @@ class ForzaConfigTests(unittest.TestCase):
         execvp.assert_called_once_with("game", ["game", "--flag"])
 
 
+CYBERPUNK = MATCH.GAMES["1091500"]
+CYBERPUNK_JSON = """{
+    "data": [{
+        "group_name": "/video/display",
+        "options": [
+            {
+                "name": "WindowMode",
+                "type": "string_list",
+                "is_dynamic": true,
+                "value": "Fullscreen",
+                "index": 2
+            },
+            {
+                "name": "Resolution",
+                "type": "string_list",
+                "is_dynamic": true,
+                "value": "1920x1080",
+                "index": 15
+            },
+            {
+                "name": "PhotoModeResolution",
+                "type": "string_list",
+                "value": "1920x1080"
+            }
+        ]
+    }]
+}
+"""
+
+
+class CyberpunkConfigTests(unittest.TestCase):
+    def test_rewrites_only_the_display_resolution(self):
+        text = MATCH.apply_resolution(CYBERPUNK_JSON, CYBERPUNK, 3440, 1440)
+        self.assertIn('"value": "3440x1440",\n                "index": 15', text)
+        self.assertIn('"name": "PhotoModeResolution",\n                "type": "string_list",\n'
+                      '                "value": "1920x1080"', text)
+        self.assertIn('"value": "Fullscreen"', text)
+
+    def test_unchanged_resolution_is_not_rewritten(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "UserSettings.json")
+            path.write_text(CYBERPUNK_JSON)
+            self.assertFalse(MATCH.update_config(path, CYBERPUNK, 1920, 1080))
+
+
 class LaunchOptionTests(unittest.TestCase):
     wrapper = "/home/u/.local/bin/omarchy-match-resolution"
 
@@ -107,6 +152,14 @@ class LaunchOptionTests(unittest.TestCase):
     def test_is_idempotent(self):
         once = OPTIONS.with_wrapper("", self.wrapper)
         self.assertEqual(OPTIONS.with_wrapper(once, self.wrapper), once)
+
+    def test_cyberpunk_skips_the_launcher(self):
+        local = {}
+        OPTIONS.configure(local, self.wrapper, ["1091500"])
+        apps = local["UserLocalConfigStore"]["Software"]["Valve"]["Steam"]["apps"]
+        options = apps["1091500"]["LaunchOptions"]
+        self.assertEqual(options, f"{self.wrapper} %command% --launcher-skip")
+        self.assertEqual(OPTIONS.configure(local, self.wrapper, ["1091500"]), [])
 
     def test_configure_only_managed_apps(self):
         local = {}
