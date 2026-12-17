@@ -122,7 +122,8 @@ install_theme() {
   [[ -d $theme_base ]] || { say "No Omarchy SDDM theme at ${theme_base#"$root"}; pick $guest by name in your theme"; return 0; }
   for file in "$theme_src"/*; do install_file 644 "$file" "$theme_dst/${file##*/}"; done
   for file in "$theme_base"/*.png "$theme_base"/theme.conf; do
-    [[ -e $file && ! -e $theme_dst/${file##*/} ]] || continue
+    # -L too: a link whose target is missing is already in place.
+    [[ -e $file && ! -e $theme_dst/${file##*/} && ! -L $theme_dst/${file##*/} ]] || continue
     $sudo_cmd ln -s -- "${file#"$root"}" "$theme_dst/${file##*/}" || die "cannot link ${file##*/} into $theme_dst"
   done
   install_text 644 "$(theme_conf_text)" "$theme_conf_dst"
