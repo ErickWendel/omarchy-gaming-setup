@@ -1,0 +1,39 @@
+#!/bin/bash
+# systemd-sleep hook: let a wired USB keyboard wake the machine from suspend.
+#
+# Before each suspend, enable wakeup on every USB keyboard (boot keyboard
+# interface, class 03/01/01) and on each hub above it, up to the root hub. The
+# kernel leaves the hubs disabled, so a key press never reached the machine.
+# Only keyboards: the dock, the monitors' hubs and the RGB controller stay unable
+# to wake it.
+#
+# Hibernation powers USB off, so the hook does nothing then. It never fails the
+# sleep: a step that cannot be done is only logged.
+
+sysfs=${KEYBOARD_WAKE_SYSFS:-/sys}
+
+log() { printf 'omarchy-keyboard-wake: %s\n' "$*" >&2; }
+
+case "${SYSTEMD_SLEEP_ACTION:-$2}" in
+  suspend | suspend-then-hibernate | hybrid-sleep) ;;
+  *) exit 0 ;;
+esac
+[[ $1 == pre ]] || exit 0
+
+found=0
+for intf in "$sysfs"/bus/usb/devices/*:*; do
+  [[ $(cat "$intf/bInterfaceClass" 2>/dev/null) == 03 &&
+     $(cat "$intf/bInterfaceSubClass" 2>/dev/null) == 01 &&
+     $(cat "$intf/bInterfaceProtocol" 2>/dev/null) == 01 ]] || continue
+  found=1
+  dev=$(readlink -f "$intf/..")
+  while [[ ${dev##*/} =~ ^([0-9]+-[0-9.]+|usb[0-9]+)$ ]]; do
+    if [[ -w $dev/power/wakeup ]]; then
+      echo enabled >"$dev/power/wakeup" || log "cannot enable wakeup on ${dev##*/}"
+    fi
+    [[ ${dev##*/} == usb* ]] && break
+    dev=${dev%/*}
+  done
+done
+((found)) || log "no USB keyboard connected"
+exit 0
