@@ -71,6 +71,7 @@ component "Keyboard wake" "$repo_dir/components/keyboard-wake/keyboard-wake.sh" 
 component "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" check
 component "Hyprland and Steam" hyprland_check
 component "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" check
+component "Session restore" "$repo_dir/components/last-session/last-session.sh" check
 component "Steam helper" "$repo_dir/components/steam/helper.sh" check
 component "Steam guest account" "$repo_dir/components/steam-guest/steam-guest.sh" check
 component PCSX2 "$repo_dir/components/pcsx2/check.sh"
