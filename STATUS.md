@@ -1,7 +1,6 @@
 # Current implementation and verification status
 
-Last updated: 2026-10-12 (Steam/PCSX2/Forza controller and display fixes;
-Delta Center startup fix; G29 PS4-mode and handbrake support).
+Last updated: 2026-12-18 (keyboard wake from suspend; hibernate on lid close).
 
 This is the resume point for the next work session. Do not rerun the initial
 investigation or close the unresolved GitHub issues solely because their files
@@ -28,6 +27,8 @@ and services are installed.
 | Emulator app entries (#6) | Working, verified by user 2026-10-24 | Ten validated `omarchy-gaming-*.desktop` entries replaced EmuDeck's tab-indented ones (backups under `~/.local/state/omarchy-gaming-setup/backups/.local/share/applications/`). `emulators.sh check` passes. The emulators show up in Omarchy's launcher search (user-verified). Steam shortcuts for them are not wanted: they are started from Omarchy's launcher (decided 2026-10-24). |
 | GExtended storage (#2) | Checked in place, clean 2026-10-24 | `scripts/storage.sh fsck` ran a full read-only `e2fsck -fn`: clean (91,981 files, 77M of 244M blocks), no ext4 errors recorded, back read-write at `/run/media/erickwendel/GExtended` with the same UUID. No copy or reformat was needed. The drive (BOT only, no UAS) reads about 91 MB/s at 5 Gb/s through a USB 3.2 hub; moving it to a port on the PC is the remaining step against the earlier read-only flips. |
 | PCSX2 controllers (#7) | Partial pass | Controllers work with Steam Input disabled; Share + Options opens PCSX2's pause menu (user-verified). PS → PCSX2 pause menu via `Escape` is installed and awaiting a user run. `check.sh` now reports udev rules, controller read access and Steam Input per shortcut; `OMARCHY_PCSX2_DIAGNOSE=1` logs each launch for a Steam/direct comparison. |
+| Keyboard wake from suspend | Working, verified 2026-12-18 | `components/keyboard-wake`: before each suspend the `omarchy-keyboard-wake` sleep hook lets USB keyboards and the hubs above them wake the machine. Suspended 88 s with nothing waking it, then the TRACER USB keyboard woke it (`wake event 0x0`). The roBa Bluetooth keyboard is not used: with the radio allowed to wake the machine, roBa's reconnect attempts woke it by itself after 32–34 s; roBa and the MX Master 3S are left at `WakeAllowed: no`. Monitors: DDC power off/standby does not work on these two (component README); they go to no-signal standby. `keyboard-wake.sh check` passes. |
+| Hibernate on lid close (battery) | Installed 2026-12-18, awaiting user test | `components/lid-hibernate`: in a bag the laptop woke from suspend by itself within a minute (non-Bluetooth wake, cause not found) and stayed on. Hibernation set up with `omarchy-hibernation-setup` (30.5 GB `/swap/swapfile`, `resume=` active after reboot), `nvidia-hibernate`/`nvidia-resume` enabled, `HandleLidSwitch=hibernate` installed; `lid-hibernate.sh check` passes. Not yet tested: close the lid on battery with no USB-C power, check it powers off and the session comes back after the disk password. The disk password screen has no Bluetooth: type it on a wired or the built-in keyboard. |
 
 ## Installed state
 

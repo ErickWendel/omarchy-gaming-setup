@@ -77,6 +77,8 @@ case "$mode" in
     component Handbrake; "$repo_dir/components/handbrake/handbrake.sh" dry-run
     component "Emulator menu entries"; "$repo_dir/components/emulators/emulators.sh" dry-run
     component Keyboard; "$repo_dir/components/keyboard/keyboard.sh" dry-run
+    component "Keyboard wake"; "$repo_dir/components/keyboard-wake/keyboard-wake.sh" dry-run
+    component "Lid hibernate"; "$repo_dir/components/lid-hibernate/lid-hibernate.sh" dry-run
     component "Hyprland game rules"
     echo "Install ~/.config/hypr/gaming.lua and displays.lua and require them from hyprland.lua"
     echo "Remove a duplicate Steam launch from ~/.config/hypr/autostart.lua"
@@ -108,6 +110,8 @@ case "$mode" in
     run "G923 wheel" "$repo_dir/components/g923/g923.sh" install
     run Handbrake "$repo_dir/components/handbrake/handbrake.sh" install
     run Keyboard "$repo_dir/components/keyboard/keyboard.sh" install
+    run "Keyboard wake" "$repo_dir/components/keyboard-wake/keyboard-wake.sh" install
+    run "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" install
     run "Hyprland game rules" "$repo_dir/components/hypr/install.sh"
     run "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" install
     if component "Stopping Steam" && stop_steam; then
