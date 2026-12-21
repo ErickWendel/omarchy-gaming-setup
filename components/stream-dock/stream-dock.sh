@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # MiraBox Stream Dock under Wine: install|check|dry-run|uninstall.
-# install runs the Windows MSI into its own Wine prefix and uses sudo for the
-# udev rule. check and dry-run change nothing. uninstall keeps the prefix
+# install runs the Windows MSI into its own Wine prefix, turns off Wine's tray
+# stand-in window, and puts the erickwendel.stream-dock widget on the bar (the
+# macOS app's menu bar item); it uses sudo for the udev rule. check and dry-run change nothing. uninstall keeps the prefix
 # (profiles live there); delete it by hand to start over.
 set -uo pipefail
 
@@ -14,13 +15,31 @@ rule_src="$component_dir/71-omarchy-stream-dock.rules"
 rule_dst=${STREAM_DOCK_RULE_DST:-/etc/udev/rules.d/71-omarchy-stream-dock.rules}
 bin_dst=${STREAM_DOCK_BIN_DST:-$HOME/.local/bin/omarchy-stream-dock}
 desktop_dst=${STREAM_DOCK_DESKTOP_DST:-$HOME/.local/share/applications/omarchy-stream-dock.desktop}
+ctl_dst=${STREAM_DOCK_CTL_DST:-$HOME/.local/bin/omarchy-stream-dock-ctl}
+plugin_id=erickwendel.stream-dock
+plugin_src="$component_dir/$plugin_id"
+plugin_dst=${STREAM_DOCK_PLUGIN_DST:-$HOME/.config/omarchy/plugins/$plugin_id}
+omarchy_cmd=${STREAM_DOCK_OMARCHY:-omarchy}
+shell_cmd=${STREAM_DOCK_SHELL:-omarchy-shell}
 sudo_cmd=${STREAM_DOCK_SUDO-sudo}
 wine_cmd=${STREAM_DOCK_WINE:-wine}
 sysfs=${STREAM_DOCK_SYSFS:-/sys}
+dev=${STREAM_DOCK_DEV:-/dev}
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR stream-dock: %s\n' "$*" >&2; exit 1; }
 same() { [[ -r $2 ]] && cmp -s "$1" "$2"; }
+same_dir() { [[ -d $2 ]] && diff -rq "$1" "$2" >/dev/null 2>&1; }
+plugin_enabled() {
+  "$omarchy_cmd" plugin list --json 2>/dev/null |
+    jq -e --arg id "$plugin_id" 'any(.[]; .id == $id and .enabled)' >/dev/null
+}
+# With no X11 tray on the desktop, Wine draws the app's tray icon in a small
+# window of its own; the bar widget replaces it.
+systray_off() {
+  awk '/^\[Software\\\\Wine\\\\Explorer\]/ { s = 1; next } /^\[/ { s = 0 }
+    s && /^"ShowSystray"=dword:00000000$/ { found = 1 } END { exit !found }' "$prefix/user.reg" 2>/dev/null
+}
 
 # Print the hidraw node names of connected Stream Dock devices.
 docks() {
@@ -39,10 +58,17 @@ check_component() {
   if same "$component_dir/omarchy-stream-dock" "$bin_dst" && same "$component_dir/omarchy-stream-dock.desktop" "$desktop_dst"; then
     say "OK   stream-dock: launcher and menu entry installed"
   else say "FAIL stream-dock: launcher or menu entry missing or outdated"; failures=1; fi
+  if systray_off; then say "OK   stream-dock: Wine tray window turned off"
+  else say "FAIL stream-dock: Wine tray window still on in $prefix"; failures=1; fi
+  if same "$component_dir/omarchy-stream-dock-ctl" "$ctl_dst" && same_dir "$plugin_src" "$plugin_dst"; then
+    say "OK   stream-dock: bar widget installed"
+  else say "FAIL stream-dock: bar widget or omarchy-stream-dock-ctl missing or outdated"; failures=1; fi
+  if plugin_enabled; then say "OK   stream-dock: bar widget enabled"
+  else say "FAIL stream-dock: bar widget $plugin_id not enabled"; failures=1; fi
   for node in $(docks); do
     found=1
-    if [[ -r /dev/$node && -w /dev/$node ]]; then say "OK   stream-dock: device /dev/$node is accessible"
-    else say "FAIL stream-dock: device /dev/$node is not accessible (replug it after installing the rule)"; failures=1; fi
+    if [[ -r $dev/$node && -w $dev/$node ]]; then say "OK   stream-dock: device $dev/$node is accessible"
+    else say "FAIL stream-dock: device $dev/$node is not accessible (replug it after installing the rule)"; failures=1; fi
   done
   [[ -n $found ]] || say "INFO stream-dock: no Stream Dock connected"
   return "$failures"
@@ -63,6 +89,30 @@ case $action in
     fi
     install -Dm755 "$component_dir/omarchy-stream-dock" "$bin_dst" || die "cannot install $bin_dst"
     install -Dm644 "$component_dir/omarchy-stream-dock.desktop" "$desktop_dst" || die "cannot install $desktop_dst"
+    install -Dm755 "$component_dir/omarchy-stream-dock-ctl" "$ctl_dst" || die "cannot install $ctl_dst"
+    if systray_off; then
+      say "Wine tray window already off"
+    else
+      WINEPREFIX=$prefix WINEDEBUG=-all "$wine_cmd" reg add 'HKCU\Software\Wine\Explorer' /v ShowSystray /t REG_DWORD /d 0 /f >/dev/null ||
+        die "cannot turn off the Wine tray window"
+      say "Turned off the Wine tray window (applies from the next Stream Dock start)"
+    fi
+    if same_dir "$plugin_src" "$plugin_dst"; then
+      say "Stream Dock bar widget already installed"
+    else
+      # Only this plugin's own folder is replaced, and only after the path checks out.
+      [[ ${plugin_dst##*/} == "$plugin_id" ]] || die "unexpected plugin folder: $plugin_dst"
+      mkdir -p -- "$plugin_dst" && cp -r -- "$plugin_src/." "$plugin_dst/" || die "cannot install $plugin_dst"
+      say "Installed the Stream Dock bar widget in $plugin_dst"
+    fi
+    if plugin_enabled; then
+      say "Stream Dock bar widget already enabled"
+    else
+      # A new plugin folder is unknown to the running shell until it rescans.
+      "$shell_cmd" shell rescanPlugins >/dev/null 2>&1 || say "omarchy-shell is not running; the widget appears at the next login"
+      "$omarchy_cmd" plugin enable "$plugin_id" right || die "cannot enable $plugin_id"
+      say "Put the Stream Dock bar widget on the bar (right)"
+    fi
     if same "$rule_src" "$rule_dst"; then
       say "udev rule already installed"
     else
@@ -73,16 +123,20 @@ case $action in
     check_component
     ;;
   uninstall)
-    rm -f -- "$bin_dst" "$desktop_dst"
+    "$omarchy_cmd" plugin disable "$plugin_id" >/dev/null 2>&1
+    [[ ${plugin_dst##*/} == "$plugin_id" && -d $plugin_dst ]] && rm -rf -- "$plugin_dst"
+    rm -f -- "$bin_dst" "$desktop_dst" "$ctl_dst"
     if [[ -e $rule_dst ]]; then
       $sudo_cmd rm -f -- "$rule_dst" || die "cannot remove $rule_dst"
       $sudo_cmd udevadm control --reload
     fi
-    say "Removed the launcher, menu entry and udev rule; the Wine prefix stays in $prefix"
+    say "Removed the bar widget, launcher, menu entry and udev rule; the Wine prefix stays in $prefix"
     ;;
   dry-run)
     say "Install the Windows Stream Dock app from $msi into the Wine prefix $prefix"
     say "Install $bin_dst and the 'Stream Dock' menu entry"
+    say "Turn off Wine's tray window in the prefix (ShowSystray=0)"
+    say "Install $ctl_dst and the $plugin_id bar widget in $plugin_dst, and put it on the bar"
     say "Install udev rule $rule_dst so the user can open Stream Dock devices (USB 5548:*)"
     ;;
   check) check_component ;;

@@ -10,6 +10,9 @@ the dock.
 | Launcher | `~/.local/bin/omarchy-stream-dock` |
 | App menu entry "Stream Dock" | `~/.local/share/applications/omarchy-stream-dock.desktop` |
 | udev rule: `uaccess` on USB vendor `5548` | `/etc/udev/rules.d/71-omarchy-stream-dock.rules` |
+| Bar widget, in place of the macOS menu bar item | `~/.config/omarchy/plugins/erickwendel.stream-dock`, on the right of the bar |
+| Show, hide and status helper the widget calls | `~/.local/bin/omarchy-stream-dock-ctl` |
+| Wine's tray stand-in window turned off | `ShowSystray=0` under `HKCU\Software\Wine\Explorer` in the prefix |
 
 The installer is not committed. Download `Stream-Dock-Installer_Windows.msi`
 from MiraBox into `~/Downloads`, or point `STREAM_DOCK_MSI` at it.
@@ -23,7 +26,27 @@ Without the rule the dock's hidraw node is root-only (`crw-------`), and the
 app opens but finds no device. After installing the rule, unplug and replug
 the dock if `check` still reports it inaccessible.
 
-`uninstall` removes the launcher, menu entry and rule but keeps the prefix,
+## The bar widget
+
+The grid icon is filled while Stream Dock runs with a dock connected, and
+outlined otherwise.
+
+- **Left click** shows the Stream Dock window on the current workspace, or
+  hides it in the special workspace `streamdock`. If the app is not running,
+  or you closed its window, it starts Stream Dock: the app allows one copy,
+  and starting it again brings back the running one's window.
+- **Right click** opens a menu with the dock's state, Show or Hide, and Quit,
+  which stops everything in the prefix (`wineserver -k`).
+
+Closing the window with its X keeps Stream Dock running in the background,
+as on Windows and macOS, so the dock's buttons keep working.
+
+Without an X11 tray on the desktop, Wine draws the app's tray icon in a small
+window of its own (`explorer.exe`, 128×20). The widget replaces it, so install
+turns that window off; this applies from the next Stream Dock start.
+
+`uninstall` removes the bar widget, helper, launcher, menu entry and rule but
+keeps the prefix,
 which holds your profiles.
 
 Tested with the dock that reports `5548:6670` ("355 35549"), Wine 11.23.
