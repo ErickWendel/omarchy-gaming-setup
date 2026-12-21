@@ -10,10 +10,23 @@
     "client": "erickwendel-msi-vectora16.local",
     "lan": "192.168.0.0/24",
     "root": "/wdblack_4TB",
-    "shares": ["SteamLibrary", "Games", "Emulation"],
+    "shares": [
+      "SteamLibrary",
+      "Games",
+      "Emulation"
+    ],
     "cache_gb": 200,
     "local_prefixes": true,
-    "local_tools": ["SteamLinuxRuntime_sniper", "SteamLinuxRuntime_soldier", "SteamLinuxRuntime_4", "SteamLinuxRuntime"],
+    "local_tools": [
+      "SteamLinuxRuntime_sniper",
+      "SteamLinuxRuntime_soldier",
+      "SteamLinuxRuntime_4",
+      "SteamLinuxRuntime"
+    ],
     "netdata_stream_key": ""
+  },
+  "nfsmw": {
+    "_comment": "Pinnacle of View's DLSS host window: the game window's size on this machine (WxH).",
+    "dlss_host_size": "3416x1386"
   }
 }

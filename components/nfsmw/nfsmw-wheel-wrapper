@@ -10,6 +10,11 @@
 # Steering reaches full lock at NFSMW_STEER_LOCK_DEG degrees lock to lock
 # (default 540, as in the NFSU2 setup) and the brake reads fully pressed at
 # NFSMW_BRAKE_FULL of its travel (default 0.72); 0 and 1 turn them off.
+# Pinnacle of View's DLSS host window must be the game's render size, or the
+# picture shows twice, stacked. The game folder is shared between machines
+# with different screens (games share), so DLSS_HOST_SIZE=WxH in
+# NFSMW_CONF (written by nfsmw.sh install from config/machine.json) is set in
+# host64/ReShade.ini before each launch.
 # Launch option: <path>/nfsmw-wheel-wrapper %command%
 shopt -s nullglob
 sysfs_root=${NFSMW_SYSFS_ROOT:-/sys}
@@ -20,6 +25,21 @@ brake_full=${NFSMW_BRAKE_FULL:-0.72}
 virtual_name='Omarchy NFS Wheel'
 log=${XDG_STATE_HOME:-$HOME/.local/state}/nfsmw-wheel-wrapper.log
 mkdir -p -- "${log%/*}" && printf '%s launch: %q\n' "$(date '+%F %T')" "$*" >"$log"
+
+conf=${NFSMW_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-gaming-setup/nfsmw.conf}
+DLSS_HOST_SIZE=
+[[ -r $conf ]] && source "$conf"
+if [[ $DLSS_HOST_SIZE =~ ^([0-9]+)x([0-9]+)$ ]]; then
+  for arg in "$@"; do
+    [[ ${arg,,} == *speed.exe ]] || continue
+    host_ini="${arg%/*}/host64/ReShade.ini"
+    if [[ -w $host_ini ]]; then
+      sed -i -E "s/^WindowWidth=[0-9]+(\r?)$/WindowWidth=${BASH_REMATCH[1]}\1/; s/^WindowHeight=[0-9]+(\r?)$/WindowHeight=${BASH_REMATCH[2]}\1/" "$host_ini" \
+        && echo "DLSS host window: $DLSS_HOST_SIZE" >>"$log"
+    fi
+    break
+  done
+fi
 
 bridge_pid=
 g923=("$sysfs_root"/bus/hid/devices/*:046D:C26E.*)
