@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Start the Windows MiraBox Stream Dock app in its own Wine prefix.
+set -euo pipefail
+
+prefix=${STREAM_DOCK_PREFIX:-$HOME/.local/share/stream-dock/prefix}
+app_dir="$prefix/drive_c/Program Files (x86)/StreamDock"
+[[ -x $app_dir/StreamDock.exe || -f $app_dir/StreamDock.exe ]] || {
+  echo "Stream Dock is not installed in $prefix; run components/stream-dock/stream-dock.sh install" >&2
+  exit 1
+}
+export WINEPREFIX=$prefix WINEDEBUG=${WINEDEBUG:--all}
+cd "$app_dir"
+exec wine StreamDock.exe "$@"
