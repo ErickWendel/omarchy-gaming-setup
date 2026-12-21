@@ -26,10 +26,10 @@ tested and changes nothing if one is missing or different.
 
 | Input | Default location | Override |
 | --- | --- | --- |
-| [PCSX2 v2.8.1](https://github.com/PCSX2/pcsx2/releases/tag/v2.8.1) `pcsx2-v2.8.1-windows-x64-Qt.7z` | `~/Downloads/pcsx2-windows/` | `PCSX2_DLSS5_DOWNLOADS` |
-| Microsoft `d3dcompiler_47.dll` (64-bit; the one winetricks fetches from [mozilla/fxc2](https://github.com/mozilla/fxc2/tree/master/dll)) | `~/Downloads/pcsx2-windows/` | |
-| [iMMERSE](https://github.com/martymcmodding/iMMERSE): `Shaders/MartysMods_LAUNCHPAD.fx`, `Shaders/MartysMods/`, `Textures/` (a sparse `git clone` is enough) | `~/Downloads/pcsx2-windows/iMMERSE` | `PCSX2_DLSS5_IMMERSE` |
-| DLSSNR Linux v0.10.0 `dlssnr-linux.addon64` and `nvngx.dll_nrfwd.dll` | `~/Downloads/dlssnr-linux/` | `PCSX2_DLSS5_DLSSNR_DIR` |
+| [PCSX2 v2.8.1](https://github.com/PCSX2/pcsx2/releases/tag/v2.8.1) `pcsx2-v2.8.1-windows-x64-Qt.7z` | `$GAMES_SETUP_DIR/pcsx2-windows/` | `PCSX2_DLSS5_DOWNLOADS` |
+| Microsoft `d3dcompiler_47.dll` (64-bit; the one winetricks fetches from [mozilla/fxc2](https://github.com/mozilla/fxc2/tree/master/dll)) | `$GAMES_SETUP_DIR/pcsx2-windows/` | |
+| [iMMERSE](https://github.com/martymcmodding/iMMERSE): `Shaders/MartysMods_LAUNCHPAD.fx`, `Shaders/MartysMods/`, `Textures/` (a sparse `git clone` is enough) | `$GAMES_SETUP_DIR/pcsx2-windows/iMMERSE` | `PCSX2_DLSS5_IMMERSE` |
+| DLSSNR Linux v0.10.0 `dlssnr-linux.addon64` and `nvngx.dll_nrfwd.dll` | `$GAMES_SETUP_DIR/dlssnr-linux/` | `PCSX2_DLSS5_DLSSNR_DIR` |
 | ReShade 6.8 add-on build `dxgi.dll` and the DLSS 5 model `nvngx_dlssnr.dll` 310.8.0 | the Pinnacle of View pack's `host64/` (see [`components/nfsu2`](../nfsu2)) | `PCSX2_DLSS5_PINNACLE_HOST` |
 | Microsoft `ucrtbase.dll` | the Assetto Corsa prefix (`compatdata/244210`, vcrun2019) | `PCSX2_DLSS5_UCRTBASE` |
 | `icuuc.dll` | Proton's own `icu.dll` | `PCSX2_DLSS5_PROTON` |

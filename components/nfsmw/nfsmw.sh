@@ -35,9 +35,9 @@ winebus_key='System\\ControlSet001\\Services\\winebus'
 hidraw_line='"DisableHidraw"=dword:00000001'
 # Pinnacle of View: the NFSU2 component's DXVK patch and layer manifest.
 nfsu2_dir="$component_dir/../nfsu2"
-downloads=${NFSMW_DOWNLOADS:-$HOME/Downloads/nfs-most-wanted}
+downloads=${NFSMW_DOWNLOADS:-${GAMES_SETUP_DIR:-$GAMES_DIR/setup-files}/nfs-most-wanted}
 pinnacle_dir=${NFSMW_PINNACLE_DIR:-$(find "$downloads" -maxdepth 1 -type d -name 'PinancleofView*' 2>/dev/null | sort | tail -1)}
-vulkan_zip=${NFSMW_VULKAN_RT_ZIP:-$HOME/Downloads/nfsu2/vulkan-runtime-components.zip}
+vulkan_zip=${NFSMW_VULKAN_RT_ZIP:-${GAMES_SETUP_DIR:-$GAMES_DIR/setup-files}/nfsu2/vulkan-runtime-components.zip}
 pinnacle_backup="$backup_root/nfsmw-pre-pinnacle"
 # What Pinnacle replaces; the backup holds the repack's copies.
 repack_files=(d3d9.dll d3d9.ini scripts reshade-shaders)

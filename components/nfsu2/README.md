@@ -16,12 +16,12 @@ NFSU2 ASI plugins.
 `install` is idempotent and does not need Steam closed, since the shortcut is not
 edited. It needs no launch options: NVAPI, which DLSS needs, is on by default in
 UMU-Proton 10. The downloads are not committed; they are read from
-`~/Downloads/nfsu2`:
+`$GAMES_SETUP_DIR/nfsu2`:
 
 | Input | Default | Override |
 | --- | --- | --- |
-| Pinnacle of View, extracted from the Nexus zip | `~/Downloads/nfsu2/PinancleofView*/` | `NFSU2_PINNACLE_DIR` |
-| LunarG Vulkan Runtime components ([download](https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip?u=)); 1.4.363 tested | `~/Downloads/nfsu2/vulkan-runtime-components.zip` | `NFSU2_VULKAN_RT_ZIP` |
+| Pinnacle of View, extracted from the Nexus zip | `$GAMES_SETUP_DIR/nfsu2/PinancleofView*/` | `NFSU2_PINNACLE_DIR` |
+| LunarG Vulkan Runtime components ([download](https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip?u=)); 1.4.363 tested | `$GAMES_SETUP_DIR/nfsu2/vulkan-runtime-components.zip` | `NFSU2_VULKAN_RT_ZIP` |
 
 The shortcut is named "Need for Speed: Underground 2" in Steam, with cover art in
 `userdata/<id>/config/grid/2674037821*` (taken from the old PS2 shortcut). It replaced
