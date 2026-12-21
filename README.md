@@ -39,6 +39,7 @@ component's README and in [`STATUS.md`](STATUS.md).
 | **USB handbrake** (`046d:c219`, a Logitech ID) fails to bind: `hid-logitech` expects a rumble report it does not have, so no input device exists at all. | The kernel option `usbhid.quirks=0x046d:0xc219:0x400000` through a Limine drop-in, so `hid-generic` binds it ([`components/handbrake`](components/handbrake/README.md)). |
 | **Handbrake lever invisible to games**: SDL maps the ID as a RumblePad 2 gamepad and drops the lever axis, so Steam and Proton never see it. | `omarchy-handbrake-bridge`, a service that hides the raw device and exposes a plain "Omarchy USB Handbrake" joystick. |
 | **Delta CW360LCD cooler screen** has only a Windows app. | The Linux build of Delta Center from [delta-cw360lcd-linux-driver](https://github.com/ErickWendel/delta-cw360lcd-linux-driver), a USB access udev rule, and a hidden login service (`scripts/delta.sh`). |
+| **MiraBox Stream Dock** has only Windows and macOS apps, and its hidraw node is root-only. | The Windows app in its own Wine prefix with a launcher and menu entry, and a udev rule giving the logged-in user the dock ([`components/stream-dock`](components/stream-dock/README.md)). |
 | **Packages** the components need are not installed by default. | `openrgb`, `steam-devices` (controller access), `protontricks`, `usb_modeswitch` and `logitech-trueforce-dkms` (G923), `python-evdev` and `python-vdf` (`scripts/packages.sh`). |
 
 ### Desktop and Steam
@@ -177,6 +178,7 @@ Then verify the hardware with [`TESTING.md`](TESTING.md).
 | Hyprland | `components/hypr/install.sh` | `~/.config/hypr/gaming.lua` (Forza window rules), `~/.config/hypr/displays.lua` (monitor layout) |
 | Emulator menu entries | `components/emulators/emulators.sh` | validated `omarchy-gaming-<id>.desktop` entries from [`manifest.json`](components/emulators/manifest.json); retires EmuDeck's tab-indented entries and listed duplicates |
 | Session restore | [`components/last-session`](components/last-session/README.md) | `omarchy-last-session` shell plugin pinned to v0.4.7 (`b4f1b0a`) and enabled |
+| Stream Dock | [`components/stream-dock`](components/stream-dock/README.md) | Windows MiraBox Stream Dock app in a Wine prefix, launcher, menu entry and a udev rule for USB `5548:*` |
 | Steam | `components/steam/install.sh` | single Steam autostart, `omarchy-match-resolution` launch option (Forza Horizon 5, Cyberpunk 2077; Cyberpunk also skips REDlauncher) |
 | PCSX2 | `components/pcsx2/install.sh` | `omarchy-pcsx2` wrapper (per-user AppImage extraction, 360° wheel range while PCSX2 runs, settings shared with the Steam guest through `/wdblack_4TB/Emulation/storage/pcsx2/omarchy-shared-settings`), `PCSX2.ini` settings, Burnout 3 3440x1440 patch, shortcuts without Steam Input; `check.sh` reports udev rules, controller access, Steam Input per shortcut |
 | Assetto Corsa | [`components/assetto-corsa`](components/assetto-corsa/README.md) | Content Manager, CSP fonts, Proton 9.0, launch wrapper, prefix components |

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Stream Dock
+Comment=MiraBox Stream Dock (Windows app under Wine)
+Exec=omarchy-stream-dock
+Icon=input-keyboard
+Categories=Utility;
+StartupWMClass=streamdock.exe
