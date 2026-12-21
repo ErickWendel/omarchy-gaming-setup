@@ -16,8 +16,8 @@ not in this repository (third-party or proprietary) are read from local files:
 
 | Input | Default | Override |
 | --- | --- | --- |
-| Content Manager | `~/Downloads/content-manager/Content Manager.exe` | `AC_CM_EXE` |
-| CSP fonts (`system/segoeui.ttf`, from acstuff) | `~/Downloads/asseto/ac-fonts.zip` | `AC_FONTS_ZIP` |
+| Content Manager | `$GAMES_SETUP_DIR/content-manager/Content Manager.exe` | `AC_CM_EXE` |
+| CSP fonts (`system/segoeui.ttf`, from acstuff) | `$GAMES_SETUP_DIR/assetto-corsa/ac-fonts.zip` | `AC_FONTS_ZIP` |
 
 ## What install does
 
@@ -122,7 +122,7 @@ Gamepad FX script. Copy its `apps` and `extension` folders into the game folder.
   installer (`C:\users\<you>\…`). That path does not exist in the game's
   prefix, so ReShade shows the preset name with every effect unticked. Point
   `PresetPath` at the file through `Z:`, e.g.
-  `Z:\home\<you>\Downloads\asseto\AC Vision Reality 1.4.7 Unreal V2\AC Vision Unreal V2.ini`.
+  `Z:\wdblack_4TB\Games\setup-files\assetto-corsa\AC Vision Reality 1.4.7 Unreal V2\AC Vision Unreal V2.ini`.
 - Ticking or unticking effects in the in-game overlay while CSP runs crashes the
   game with a CSP "Generic error"; a full race without touching the overlay
   does not. Change the `Techniques=` line of the preset with the game closed.

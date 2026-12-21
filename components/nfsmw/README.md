@@ -125,7 +125,7 @@ grip loss, centring, soft lock, crashes, kerbs, road rumble). Only that plugin
 is installed, not the pack's VR or gameplay mods.
 
 Put the release zip (`mw2005-immersion-pack-v*.zip`, v0.30.0 tested) in
-`~/Downloads/nfs-most-wanted` or set `NFSMW_FFB_ZIP`; `install` takes the
+`$GAMES_SETUP_DIR/nfs-most-wanted` or set `NFSMW_FFB_ZIP`; `install` takes the
 newest one. It needs speed.exe v1.3, which the repack has; on another exe the
 plugin logs "not v1.3" and lets the game's own force feedback through.
 
@@ -169,7 +169,7 @@ Pinnacle of View for Most Wanted (Nexus mod 328) is the same pack as the
 [NFSU2 one](../nfsu2/README.md#why-it-is-set-up-this-way): ReShade 6.8 as a
 Vulkan layer on a custom DXVK `d3d9.dll`, with lumenite, BaBa GI and qUINT
 Lightroom, plus newer WidescreenFix and HD Reflections builds. Extract the
-zip into `~/Downloads/nfs-most-wanted/` (`NFSMW_PINNACLE_DIR`), then, with the
+zip into `$GAMES_SETUP_DIR/nfs-most-wanted/` (`NFSMW_PINNACLE_DIR`), then, with the
 game closed:
 
 ```bash
@@ -182,7 +182,7 @@ game closed:
 (once, so it always holds the repack's files). It then uses the NFSU2
 component's [`patch_dxvk.py`](../nfsu2/patch_dxvk.py) and
 [`ReShade32.json`](../nfsu2/ReShade32.json), the Khronos x86 `vulkan-1.dll`
-from `~/Downloads/nfsu2/vulkan-runtime-components.zip` (`NFSMW_VULKAN_RT_ZIP`),
+from `$GAMES_SETUP_DIR/nfsu2/vulkan-runtime-components.zip` (`NFSMW_VULKAN_RT_ZIP`),
 and registers the layer and `vulkan-1=native,builtin` in the prefix. The
 repack's ASI loader and its other mods (MWFixes, MW360Tweaks, Unlimiter,
 Extra Options) stay. On the first switch:

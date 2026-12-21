@@ -90,12 +90,12 @@ On the fresh Omarchy install:
    | Delta runtime `delta-center-linux-compat-2.0.11-x64.tar.gz` | any path, passed with `--delta-archive` | Delta |
    | PCSX2 AppImage, made executable | `~/Applications/pcsx2-Qt.AppImage` | PCSX2 |
    | PS2 BIOS, ROMs, other emulators | where PCSX2/EmuDeck expect them (`/wdblack_4TB/Emulation`) | PCSX2 |
-   | Content Manager | `~/Downloads/content-manager/Content Manager.exe` (or `AC_CM_EXE`) | Assetto Corsa |
-   | CSP fonts | `~/Downloads/asseto/ac-fonts.zip` (or `AC_FONTS_ZIP`) | Assetto Corsa |
-   | Pinnacle of View, extracted ([Nexus](https://www.nexusmods.com/needforspeedunderground2/mods/111?tab=description)) | `~/Downloads/nfsu2/PinancleofView*/` | NFS Underground 2 |
-   | LunarG Vulkan Runtime components zip | `~/Downloads/nfsu2/vulkan-runtime-components.zip` | NFS Underground 2 |
-   | PCSX2 2.8.1 for Windows, `d3dcompiler_47.dll`, iMMERSE | `~/Downloads/pcsx2-windows/` | PCSX2 with DLSS 5 |
-   | DLSSNR Linux add-on and forwarder | `~/Downloads/dlssnr-linux/` | PCSX2 with DLSS 5 |
+   | Content Manager | `$GAMES_SETUP_DIR/content-manager/Content Manager.exe` (or `AC_CM_EXE`) | Assetto Corsa |
+   | CSP fonts | `$GAMES_SETUP_DIR/assetto-corsa/ac-fonts.zip` (or `AC_FONTS_ZIP`) | Assetto Corsa |
+   | Pinnacle of View, extracted ([Nexus](https://www.nexusmods.com/needforspeedunderground2/mods/111?tab=description)) | `$GAMES_SETUP_DIR/nfsu2/PinancleofView*/` | NFS Underground 2 |
+   | LunarG Vulkan Runtime components zip | `$GAMES_SETUP_DIR/nfsu2/vulkan-runtime-components.zip` | NFS Underground 2 |
+   | PCSX2 2.8.1 for Windows, `d3dcompiler_47.dll`, iMMERSE | `$GAMES_SETUP_DIR/pcsx2-windows/` | PCSX2 with DLSS 5 |
+   | DLSSNR Linux add-on and forwarder | `$GAMES_SETUP_DIR/dlssnr-linux/` | PCSX2 with DLSS 5 |
 
    Rebuild the Delta archive from the driver repository if you lost it; its
    README explains how (`npm run assemble:linux`, then `tar`).

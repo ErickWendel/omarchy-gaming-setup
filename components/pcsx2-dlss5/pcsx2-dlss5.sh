@@ -17,11 +17,11 @@ pcsx2_dir=${PCSX2_DLSS5_DIR:-$GAMES_DIR/PCSX2-Windows}
 compat_dir=${PCSX2_DLSS5_PREFIX:-$HOME/.local/share/omarchy-gaming-setup/prefixes/pcsx2-windows}
 prefix="$compat_dir/pfx"
 proton=${PCSX2_DLSS5_PROTON:-$steam_root/compatibilitytools.d/GE-Proton11-1/proton}
-downloads=${PCSX2_DLSS5_DOWNLOADS:-$HOME/Downloads/pcsx2-windows}
-dlssnr_dir=${PCSX2_DLSS5_DLSSNR_DIR:-$HOME/Downloads/dlssnr-linux}
+downloads=${PCSX2_DLSS5_DOWNLOADS:-${GAMES_SETUP_DIR:-$GAMES_DIR/setup-files}/pcsx2-windows}
+dlssnr_dir=${PCSX2_DLSS5_DLSSNR_DIR:-${GAMES_SETUP_DIR:-$GAMES_DIR/setup-files}/dlssnr-linux}
 # ReShade 6.8 (add-on build) and the DLSS 5 model come from the Pinnacle of
 # View pack that components/nfsu2 also uses.
-pinnacle_host=${PCSX2_DLSS5_PINNACLE_HOST:-$(find "$HOME/Downloads/nfsu2" -maxdepth 2 -type d -path '*PinancleofView*/host64' 2>/dev/null | sort | tail -1)}
+pinnacle_host=${PCSX2_DLSS5_PINNACLE_HOST:-$(find "${GAMES_SETUP_DIR:-$GAMES_DIR/setup-files}/nfsu2" -maxdepth 2 -type d -path '*PinancleofView*/host64' 2>/dev/null | sort | tail -1)}
 # Microsoft's ucrtbase.dll, from the Assetto Corsa prefix (vcrun2019).
 ucrtbase_src=${PCSX2_DLSS5_UCRTBASE:-$STEAM_LIBRARY/steamapps/compatdata/244210/pfx/drive_c/windows/system32/ucrtbase.dll}
 icu_src="$(dirname -- "$proton")/files/lib/wine/x86_64-windows/icu.dll"
