@@ -2,7 +2,8 @@
 # MiraBox Stream Dock under Wine: install|check|dry-run|uninstall.
 # install runs the Windows MSI into its own Wine prefix, turns off Wine's tray
 # stand-in window, and puts the erickwendel.stream-dock widget on the bar (the
-# macOS app's menu bar item); it uses sudo for the udev rule. check and dry-run change nothing. uninstall keeps the prefix
+# macOS app's menu bar item), and starts Stream Dock hidden at login through the
+# stream-dock.service user unit; it uses sudo for the udev rule. check and dry-run change nothing. uninstall keeps the prefix
 # (profiles live there); delete it by hand to start over.
 set -uo pipefail
 
@@ -21,6 +22,9 @@ plugin_src="$component_dir/$plugin_id"
 plugin_dst=${STREAM_DOCK_PLUGIN_DST:-$HOME/.config/omarchy/plugins/$plugin_id}
 omarchy_cmd=${STREAM_DOCK_OMARCHY:-omarchy}
 shell_cmd=${STREAM_DOCK_SHELL:-omarchy-shell}
+unit=stream-dock.service
+unit_dst=${STREAM_DOCK_UNIT_DST:-$HOME/.config/systemd/user/$unit}
+systemctl_cmd=${STREAM_DOCK_SYSTEMCTL:-systemctl}
 sudo_cmd=${STREAM_DOCK_SUDO-sudo}
 wine_cmd=${STREAM_DOCK_WINE:-wine}
 sysfs=${STREAM_DOCK_SYSFS:-/sys}
@@ -65,6 +69,9 @@ check_component() {
   else say "FAIL stream-dock: bar widget or omarchy-stream-dock-ctl missing or outdated"; failures=1; fi
   if plugin_enabled; then say "OK   stream-dock: bar widget enabled"
   else say "FAIL stream-dock: bar widget $plugin_id not enabled"; failures=1; fi
+  if same "$component_dir/$unit" "$unit_dst" && "$systemctl_cmd" --user is-enabled --quiet "$unit"; then
+    say "OK   stream-dock: starts hidden at login ($unit enabled)"
+  else say "FAIL stream-dock: $unit missing, outdated or not enabled"; failures=1; fi
   for node in $(docks); do
     found=1
     if [[ -r $dev/$node && -w $dev/$node ]]; then say "OK   stream-dock: device $dev/$node is accessible"
@@ -113,6 +120,15 @@ case $action in
       "$omarchy_cmd" plugin enable "$plugin_id" right || die "cannot enable $plugin_id"
       say "Put the Stream Dock bar widget on the bar (right)"
     fi
+    if same "$component_dir/$unit" "$unit_dst" && "$systemctl_cmd" --user is-enabled --quiet "$unit"; then
+      say "$unit already installed and enabled"
+    else
+      install -Dm644 "$component_dir/$unit" "$unit_dst" || die "cannot install $unit_dst"
+      "$systemctl_cmd" --user daemon-reload
+      # enable, not enable --now: the app may already be open in this session.
+      "$systemctl_cmd" --user enable "$unit" >/dev/null 2>&1 || die "cannot enable $unit"
+      say "Enabled $unit: Stream Dock starts hidden at the next login"
+    fi
     if same "$rule_src" "$rule_dst"; then
       say "udev rule already installed"
     else
@@ -123,6 +139,8 @@ case $action in
     check_component
     ;;
   uninstall)
+    "$systemctl_cmd" --user disable "$unit" >/dev/null 2>&1
+    rm -f -- "$unit_dst"; "$systemctl_cmd" --user daemon-reload
     "$omarchy_cmd" plugin disable "$plugin_id" >/dev/null 2>&1
     [[ ${plugin_dst##*/} == "$plugin_id" && -d $plugin_dst ]] && rm -rf -- "$plugin_dst"
     rm -f -- "$bin_dst" "$desktop_dst" "$ctl_dst"
@@ -130,13 +148,14 @@ case $action in
       $sudo_cmd rm -f -- "$rule_dst" || die "cannot remove $rule_dst"
       $sudo_cmd udevadm control --reload
     fi
-    say "Removed the bar widget, launcher, menu entry and udev rule; the Wine prefix stays in $prefix"
+    say "Removed the login start, bar widget, launcher, menu entry and udev rule; the Wine prefix stays in $prefix"
     ;;
   dry-run)
     say "Install the Windows Stream Dock app from $msi into the Wine prefix $prefix"
     say "Install $bin_dst and the 'Stream Dock' menu entry"
     say "Turn off Wine's tray window in the prefix (ShowSystray=0)"
     say "Install $ctl_dst and the $plugin_id bar widget in $plugin_dst, and put it on the bar"
+    say "Install and enable $unit_dst: Stream Dock starts hidden at login"
     say "Install udev rule $rule_dst so the user can open Stream Dock devices (USB 5548:*)"
     ;;
   check) check_component ;;

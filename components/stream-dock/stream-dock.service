@@ -1,0 +1,15 @@
+[Unit]
+Description=MiraBox Stream Dock, started hidden (the bar widget shows it)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+# start-hidden launches the app and returns once its window is tucked away;
+# the app keeps running in this unit until logout or Quit in the bar widget.
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.local/bin/omarchy-stream-dock-ctl start-hidden
+TimeoutStartSec=90
+
+[Install]
+WantedBy=graphical-session.target

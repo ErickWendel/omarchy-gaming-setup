@@ -12,6 +12,7 @@ the dock.
 | udev rule: `uaccess` on USB vendor `5548` | `/etc/udev/rules.d/71-omarchy-stream-dock.rules` |
 | Bar widget, in place of the macOS menu bar item | `~/.config/omarchy/plugins/erickwendel.stream-dock`, on the right of the bar |
 | Show, hide and status helper the widget calls | `~/.local/bin/omarchy-stream-dock-ctl` |
+| Hidden start at login | `~/.config/systemd/user/stream-dock.service`, enabled |
 | Wine's tray stand-in window turned off | `ShowSystray=0` under `HKCU\Software\Wine\Explorer` in the prefix |
 
 The installer is not committed. Download `Stream-Dock-Installer_Windows.msi`
@@ -37,6 +38,13 @@ outlined otherwise.
   and starting it again brings back the running one's window.
 - **Right click** opens a menu with the dock's state, Show or Hide, and Quit,
   which stops everything in the prefix (`wineserver -k`).
+
+At login, `stream-dock.service` runs `omarchy-stream-dock-ctl start-hidden`:
+a named Hyprland window rule sends the splash screen and main window straight
+to `special:streamdock`, so nothing flashes on screen, and the rule is removed
+once the main window is there. Only the bar icon shows; the dock works at
+once. Opening Stream Dock later from the app launcher or the icon shows the
+window as usual.
 
 Closing the window with its X keeps Stream Dock running in the background,
 as on Windows and macOS, so the dock's buttons keep working.
