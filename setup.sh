@@ -79,6 +79,7 @@ case "$mode" in
     component Keyboard; "$repo_dir/components/keyboard/keyboard.sh" dry-run
     component "Keyboard wake"; "$repo_dir/components/keyboard-wake/keyboard-wake.sh" dry-run
     component "Lid hibernate"; "$repo_dir/components/lid-hibernate/lid-hibernate.sh" dry-run
+    component "Elgato Prompter"; "$repo_dir/components/prompter/prompter.sh" dry-run
     component "Session restore"; "$repo_dir/components/last-session/last-session.sh" dry-run
     component "Stream Dock"; "$repo_dir/components/stream-dock/stream-dock.sh" dry-run
     component "Hyprland game rules"
@@ -114,6 +115,7 @@ case "$mode" in
     run Keyboard "$repo_dir/components/keyboard/keyboard.sh" install
     run "Keyboard wake" "$repo_dir/components/keyboard-wake/keyboard-wake.sh" install
     run "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" install
+    run "Elgato Prompter" "$repo_dir/components/prompter/prompter.sh" install
     run "Hyprland game rules" "$repo_dir/components/hypr/install.sh"
     run "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" install
     run "Session restore" "$repo_dir/components/last-session/last-session.sh" install

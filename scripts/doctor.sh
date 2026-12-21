@@ -69,6 +69,7 @@ component Handbrake "$repo_dir/components/handbrake/handbrake.sh" check
 component Keyboard "$repo_dir/components/keyboard/keyboard.sh" check
 component "Keyboard wake" "$repo_dir/components/keyboard-wake/keyboard-wake.sh" check
 component "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" check
+component "Elgato Prompter" "$repo_dir/components/prompter/prompter.sh" check
 component "Hyprland and Steam" hyprland_check
 component "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" check
 component "Session restore" "$repo_dir/components/last-session/last-session.sh" check
