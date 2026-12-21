@@ -103,10 +103,19 @@ try:
     d = json.load(open(cfg))
 except (OSError, ValueError):
     print("  shell.json unreadable; set the widget's 'Light addresses' to:", hosts); raise SystemExit
-plugins = d.setdefault("plugins", [])
-entry = next((x for x in plugins if x.get("id") == pid), None)
+# A bar widget reads its settings from its INLINE entry in bar.layout.<section>,
+# not from the top-level plugins[] array (see Ui/BarWidget.qml setting()).
+entry = None
+for section in (d.get("bar", {}).get("layout", {}) or {}).values():
+    if isinstance(section, list):
+        for e in section:
+            if isinstance(e, dict) and e.get("id") == pid:
+                entry = e
 if entry is None:
-    entry = {"id": pid}; plugins.append(entry)
+    print(f"  widget not on the bar yet; enable it, then set 'Light addresses' to: {hosts}")
+    raise SystemExit
+# Drop any stale top-level plugins[] entry a previous version wrote.
+d["plugins"] = [x for x in d.get("plugins", []) if x.get("id") != pid]
 cur = (entry.get("hosts") or "").strip()
 if cur and "127.0.0.1" not in cur and "localhost" not in cur:
     print(f"  widget already has custom hosts ({cur!r}); leaving as-is.")
