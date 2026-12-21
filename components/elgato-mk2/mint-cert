@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Mint a client certificate the Elgato Key Light Air MK.2 accepts over its
+# mutual-TLS WebSocket, and install it (with the Elgato root CA) into a runtime
+# certs directory. No certificate material is committed to this repository.
+#
+# Why this is needed: the MK.2 firmware dropped the plain-HTTP API and now
+# demands a client certificate that chains to "Elgato Lights Root CA"; a
+# self-signed cert is refused at the TLS layer (alert 48, unknown_ca). Elgato's
+# own desktop app ships the intermediate CA *and its private key* inside the
+# macOS build (directory `pki_Key_Light_Air_Mk2`) and uses it to sign the client
+# certs it presents. This script reuses that same PKI to sign one leaf for local
+# control of your own lights, then discards the CA private key — only the minted
+# leaf, its key, and the public root remain on disk.
+#
+# Usage:
+#   mint-cert [--out DIR] [--app-zip PATH] [--force]
+#
+#   --out DIR     where to install client-chain.pem / client.key / root.crt.pem
+#                 (default: ~/.local/share/omarchy-elgato/certs)
+#   --app-zip P   a macOS "ElgatoControlCenter-*.app.zip" already on disk;
+#                 if omitted, the pinned version below is downloaded.
+#   --force       re-mint even if a cert is already present.
+
+# Pinned macOS Control Center build that carries the PKI (verified by hash).
+APP_URL="https://edge.elgato.com/egc/macos/eccm/1.9.2/ElgatoControlCenter-1.9.2.21032.app.zip"
+APP_SHA256="77d332b5c04ced0843b05c2981a6988b25b22d047ed0e8ce52614c5c8479cd23"
+PKI_DIRNAME="pki_Key_Light_Air_Mk2"
+
+out="${ELGATO_CERTS_DIR:-$HOME/.local/share/omarchy-elgato/certs}"
+app_zip=""
+force=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --app-zip) app_zip="$2"; shift 2 ;;
+    --force) force=1; shift ;;
+    *) echo "mint-cert: unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+die() { echo "mint-cert: $*" >&2; exit 1; }
+
+if [[ -s $out/client-chain.pem && -s $out/client.key && $force -eq 0 ]]; then
+  # Still valid and not expiring within 30 days? Then leave it.
+  if openssl x509 -in "$out/client-chain.pem" -checkend 2592000 >/dev/null 2>&1; then
+    echo "client certificate already present in $out (use --force to re-mint)"
+    exit 0
+  fi
+fi
+
+command -v openssl >/dev/null || die "openssl is required"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# 1. Obtain the macOS app bundle (download pinned build, or use a supplied zip).
+if [[ -n $app_zip ]]; then
+  [[ -r $app_zip ]] || die "cannot read --app-zip: $app_zip"
+  cp -- "$app_zip" "$work/cc.zip"
+else
+  command -v curl >/dev/null || die "curl is required to download Control Center"
+  echo "Downloading Elgato Control Center (macOS, for its light PKI)..."
+  curl -fsSL -o "$work/cc.zip" "$APP_URL" || die "download failed: $APP_URL"
+fi
+
+have=$(sha256sum "$work/cc.zip" | cut -d' ' -f1)
+if [[ -n $app_zip ]]; then
+  echo "Supplied app zip sha256: $have"
+elif [[ $have != "$APP_SHA256" ]]; then
+  die "download hash mismatch (got $have, expected $APP_SHA256)"
+fi
+
+# 2. Extract only the PKI directory.
+( cd "$work" && { bsdtar -xf cc.zip 2>/dev/null || unzip -q cc.zip; } )
+pki=$(find "$work" -type d -name "$PKI_DIRNAME" -print -quit)
+[[ -n $pki ]] || die "no $PKI_DIRNAME directory in the app bundle"
+for f in intermediate.crt.pem intermediate.key.pem root.crt.pem; do
+  [[ -r "$pki/$f" ]] || die "missing $f in $pki"
+done
+
+# 3. Mint a clientAuth leaf signed by the Elgato intermediate CA.
+openssl ecparam -name prime256v1 -genkey -noout -out "$work/client.key"
+openssl req -new -key "$work/client.key" -out "$work/client.csr" \
+  -subj "/C=US/O=Elgato/CN=omarchy-keylight-client"
+cat > "$work/ext.cnf" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+ca_key_args=(-CAkey "$pki/intermediate.key.pem")
+if grep -q ENCRYPTED "$pki/intermediate.key.pem"; then
+  die "the shipped intermediate key is passphrase-protected; unexpected for this build"
+fi
+openssl x509 -req -in "$work/client.csr" \
+  -CA "$pki/intermediate.crt.pem" "${ca_key_args[@]}" \
+  -CAcreateserial -days 3650 -sha256 -extfile "$work/ext.cnf" \
+  -out "$work/client.crt" >/dev/null 2>&1 || die "signing failed"
+
+# 4. Install leaf+intermediate chain, key, and public root. The CA private key
+#    is never copied out of the temp dir, which is wiped on exit.
+mkdir -p "$out"; chmod 700 "$(dirname "$out")" "$out" 2>/dev/null || true
+cat "$work/client.crt" "$pki/intermediate.crt.pem" > "$out/client-chain.pem"
+cp "$work/client.key" "$out/client.key"
+cp "$pki/root.crt.pem" "$out/root.crt.pem"
+chmod 600 "$out/client-chain.pem" "$out/client.key"
+chmod 644 "$out/root.crt.pem"
+
+echo "Minted client certificate into $out:"
+openssl x509 -in "$out/client-chain.pem" -noout -subject -enddate | sed 's/^/  /'
