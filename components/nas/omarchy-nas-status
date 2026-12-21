@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Print the games share's state as one JSON line, for the bar plugin.
+
+server: connected laptop, bytes served per second, whether sleep is blocked.
+client: mounted shares, bytes read from the desktop per second, cache use.
+Both: the Wi-Fi link rate. Rates come from the difference with the previous
+call, kept in $XDG_RUNTIME_DIR. Reads /etc/omarchy-nas.conf (components/nas).
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+CONF = os.environ.get("OMARCHY_NAS_CONF", "/etc/omarchy-nas.conf")
+STATUS = os.environ.get("OMARCHY_NAS_STATUS", "/run/omarchy-nas/status.json")
+NFSD = os.environ.get("OMARCHY_NAS_NFSD_STATS", "/proc/net/rpc/nfsd")
+MOUNTSTATS = os.environ.get("OMARCHY_NAS_MOUNTSTATS", "/proc/self/mountstats")
+CACHE_DIR = os.environ.get("OMARCHY_NAS_CACHE_DIR", "/var/cache/fscache")
+STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-nas-rate.json")
+PROC = os.environ.get("OMARCHY_NAS_PROC", "/proc")
+LOADS = os.environ.get(
+    "OMARCHY_NAS_LOADS", os.path.expanduser("~/.local/state/omarchy-nas/loads.log"))
+# A game counts as loading until it has read less than this for IDLE seconds.
+ACTIVE_BPS = 1024 * 1024
+IDLE = 20
+
+
+def conf():
+    values = {}
+    try:
+        for line in open(CONF):
+            key, sep, value = line.strip().partition("=")
+            if sep and not key.startswith("#"):
+                values[key] = value.strip('"')
+    except OSError:
+        pass
+    return values
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    try:
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(state, f)
+        os.replace(STATE + ".tmp", STATE)
+    except OSError:
+        pass
+
+
+def rate(name, total):
+    """Bytes per second since the previous call for this counter."""
+    now = time.monotonic()
+    state = load_state()
+    prev = state.get(name)
+    state[name] = [now, total]
+    save_state(state)
+    if not prev or now <= prev[0] or total < prev[1]:
+        return 0
+    return int((total - prev[1]) / (now - prev[0]))
+
+
+def wifi_mbps():
+    try:
+        devs = subprocess.run(["iw", "dev"], capture_output=True, text=True, timeout=2).stdout
+        dev = next(l.split()[1] for l in devs.splitlines() if l.strip().startswith("Interface"))
+        link = subprocess.run(["iw", "dev", dev, "link"], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, StopIteration, subprocess.SubprocessError):
+        return 0
+    for line in link.splitlines():
+        if "tx bitrate:" in line:
+            try:
+                return int(float(line.split("tx bitrate:")[1].split()[0]))
+            except (IndexError, ValueError):
+                return 0
+    return 0
+
+
+def server(c):
+    try:
+        status = json.load(open(STATUS))
+    except (OSError, ValueError):
+        status = {"clients": [], "sleep_blocked": False}
+    served = 0
+    try:
+        for line in open(NFSD):
+            if line.startswith("io "):
+                served = sum(int(v) for v in line.split()[1:3])
+    except (OSError, ValueError):
+        pass
+    clients = [str(x.get("address", ""))[:64] for x in status.get("clients", [])][:8]
+    return {
+        "role": "server",
+        "state": "serving" if clients else "idle",
+        "clients": clients,
+        "laptop": c.get("NAS_CLIENT", ""),
+        "rate": rate("server", served),
+        "sleep_blocked": bool(status.get("sleep_blocked")),
+        "dashboard": "http://localhost:19999",
+    }
+
+
+def running_game():
+    """(appid, launch time) of the Steam game running now, newest first.
+
+    Steam starts every game, non-Steam shortcuts included, under its reaper
+    with "SteamLaunch AppId=<id>" on the command line."""
+    best = None
+    try:
+        boot = time.time() - float(open(os.path.join(PROC, "uptime")).read().split()[0])
+        tick = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return None
+    for pid in os.listdir(PROC):
+        if not pid.isdigit():
+            continue
+        try:
+            args = open(os.path.join(PROC, pid, "cmdline"), "rb").read().split(b"\0")
+            if b"SteamLaunch" not in args:
+                continue
+            appid = next(a[6:].decode() for a in args if a.startswith(b"AppId="))
+            stat = open(os.path.join(PROC, pid, "stat")).read()
+            started = boot + int(stat.rsplit(")", 1)[1].split()[19]) / tick
+        except (OSError, StopIteration, ValueError, IndexError):
+            continue
+        if appid.isdigit() and (best is None or started > best[1]):
+            best = (appid, started)
+    return best
+
+
+def game_name(root, appid):
+    try:
+        for line in open(f"{root}/SteamLibrary/steamapps/appmanifest_{appid}.acf", errors="replace"):
+            parts = line.split('"')
+            if len(parts) > 3 and parts[1] == "name":
+                return parts[3][:48]
+    except OSError:
+        pass
+    try:  # a non-Steam shortcut: the title Steam gives its window
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2).stdout
+        for w in json.loads(out):
+            if w.get("class") == f"steam_app_{appid}" and w.get("title"):
+                return str(w["title"])[:48]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return f"App {appid}"
+
+
+def track_game(root, read, rate_now):
+    """What the running game has read from the desktop since it launched, and
+    how long loading took: loading ends once reads stay low for IDLE seconds.
+    Each finished load is appended to LOADS, to compare games over time."""
+    game = running_game()
+    state = load_state()
+    track = state.get("game") or {}
+    if not game:
+        if track:
+            state.pop("game", None)
+            save_state(state)
+        return None
+    appid, started = game
+    now = time.time()
+    if track.get("appid") != appid or abs(track.get("started", 0) - started) > 2:
+        track = {"appid": appid, "started": started, "read0": read, "active": now,
+                 "name": game_name(root, appid), "logged": False}
+        if now - started > IDLE and rate_now < ACTIVE_BPS:
+            # First seen after it loaded (the bar started late): no load time.
+            track.update(active=started - IDLE, logged=True, late=True)
+    if rate_now >= ACTIVE_BPS:
+        track["active"] = now
+    loading = now - track["active"] < IDLE
+    load_seconds = int(track["active"] - started)
+    got = max(0, read - track["read0"])
+    if not loading and not track["logged"]:
+        track["logged"] = True
+        try:
+            os.makedirs(os.path.dirname(LOADS), exist_ok=True)
+            with open(LOADS, "a") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M')}\t{track['name']}\t{load_seconds}s\t{got // 1048576} MB\n")
+        except OSError:
+            pass
+    state["game"] = track
+    save_state(state)
+    return {"appid": appid, "name": track["name"], "loading": loading,
+            "elapsed": int(now - started), "read": got,
+            "load_seconds": None if track.get("late") else load_seconds}
+
+
+def client(c):
+    root = c.get("NAS_ROOT", "/wdblack_4TB")
+    mounted, read = [], 0
+    try:
+        device = None
+        for line in open(MOUNTSTATS):
+            if line.startswith("device "):
+                parts = line.split()
+                device = parts[4] if len(parts) > 4 and parts[7:8] == ["nfs4"] else None
+                if device and device.startswith(root + "/"):
+                    mounted.append(device[len(root) + 1:][:64])
+                else:
+                    device = None
+            elif device and line.strip().startswith("bytes:"):
+                fields = [int(v) for v in line.split()[1:]]
+                read += sum(fields[4:6])  # bytes read from / written to the server
+    except (OSError, ValueError):
+        pass
+    server_host = c.get("NAS_SERVER", "")
+    reachable = True
+    if not mounted and server_host:
+        try:
+            socket.create_connection((server_host, 2049), timeout=1).close()
+        except OSError:
+            reachable = False
+    cache = {}
+    try:
+        usage = shutil.disk_usage(CACHE_DIR)
+        cache = {"used": usage.used, "total": usage.total}
+    except OSError:
+        pass
+    rate_now = rate("client", read)
+    return {
+        "role": "client",
+        "state": "mounted" if mounted else ("idle" if reachable else "unreachable"),
+        "mounted": mounted,
+        "server": server_host,
+        "rate": rate_now,
+        "game": track_game(root, read, rate_now),
+        "cache": cache,
+        "dashboard": f"http://{server_host or 'localhost'}:19999",
+    }
+
+
+def main():
+    c = conf()
+    role = c.get("NAS_ROLE")
+    if role == "server":
+        out = server(c)
+    elif role == "client":
+        out = client(c)
+    else:
+        out = {"role": "none", "state": "off"}
+    out["wifi_mbps"] = wifi_mbps()
+    json.dump(out, sys.stdout)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

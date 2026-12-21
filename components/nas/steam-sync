@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Push the desktop's Steam setup for the shared games to the laptop over SSH:
+# the shared SteamLibrary as a library folder, non-Steam shortcuts and their
+# artwork, custom Proton builds, the per-game Proton choice, and launch
+# options. GPU model names in launch options become the vendor (nas gpu.vendor)
+# so one value fits the 5070 and the 5080. Run on the desktop:
+#   components/nas/steam-sync [user@]laptop.local
+# The laptop's Steam must be closed (this exits it). Every file it replaces
+# on the laptop is first copied to <file>.before-steam-sync-<time>.
+set -euo pipefail
+
+component_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=../../scripts/lib/machine.sh
+source "$component_dir/../../scripts/lib/machine.sh"
+
+host=${1:-$USER@$(machine_get nas.client)}
+steam=${STEAM_ROOT:-$HOME/.local/share/Steam}
+library="$(machine_get nas.root /wdblack_4TB)/SteamLibrary"
+vendor=$(machine_get gpu.vendor NVIDIA)
+stamp=$(date +%Y%m%d%H%M%S)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+mapfile -t users < <(find "$steam/userdata" -mindepth 1 -maxdepth 1 -type d -name '[1-9]*' -printf '%f\n')
+user=${STEAM_USER_ID:-${users[0]}}
+((${#users[@]} == 1)) || [[ -n ${STEAM_USER_ID:-} ]] || { echo "several Steam users; set STEAM_USER_ID" >&2; exit 2; }
+remote_steam='$HOME/.local/share/Steam'
+
+say() { printf '%s\n' "$*"; }
+rsh() { ssh -o BatchMode=yes "$host" "$@"; }
+
+say "Closing Steam on $host"
+rsh 'pgrep -x steam >/dev/null || exit 0; steam -shutdown >/dev/null 2>&1 & for i in $(seq 30); do pgrep -x steam >/dev/null || exit 0; sleep 1; done; echo "Steam did not exit" >&2; exit 1'
+rsh "test -d $remote_steam/userdata/$user/config" || { say "Steam on $host has not signed in as $user yet"; exit 1; }
+
+say "Proton builds -> $host"
+rsh "mkdir -p $remote_steam/compatibilitytools.d"
+rsync -a --delete-after "$steam/compatibilitytools.d/" "$host:.local/share/Steam/compatibilitytools.d/"
+
+say "Shortcut artwork -> $host"
+rsync -a "$steam/userdata/$user/config/grid/" "$host:.local/share/Steam/userdata/$user/config/grid/"
+
+# Pull the laptop's files, merge on the desktop (python-vdf), push back.
+fetch() { scp -q "$host:.local/share/Steam/$1" "$work/$2" 2>/dev/null || : >"$work/$2"; }
+fetch steamapps/libraryfolders.vdf libraryfolders.vdf
+fetch config/config.vdf config.vdf
+fetch "userdata/$user/config/localconfig.vdf" localconfig.vdf
+fetch "userdata/$user/config/shortcuts.vdf" shortcuts.vdf
+
+python3 - "$steam" "$user" "$work" "$library" "$vendor" <<'PY'
+import os, re, sys, vdf
+steam, user, work, library, vendor = sys.argv[1:]
+mine = lambda *p: os.path.join(steam, *p)
+theirs = lambda name: os.path.join(work, name)
+gpu_model = re.compile(r'((?:DXVK|VKD3D)_FILTER_DEVICE_NAME=)"[^"]*"')
+# Games played from the share get the free-space cache (components/nas/
+# statfs-cache.c, built by nas.sh on the laptop): Wine asks NFS for free space
+# hundreds of times a second while loading.
+SHIM = '$HOME/.local/lib/omarchy-nas/libstatfs-cache.so'
+PRELOAD = f'LD_PRELOAD="$LD_PRELOAD:{SHIM}" '
+def portable(opts):
+    return gpu_model.sub(lambda m: f'{m.group(1)}"{vendor}"', opts)
+def with_shim(opts):
+    opts = opts or "%command%"
+    if "libstatfs-cache" in opts:
+        return opts
+    if "%command%" not in opts:
+        opts += " %command%"
+    return PRELOAD + opts
+def load(path, binary=False):
+    if not os.path.getsize(path):
+        return None
+    return vdf.binary_load(open(path, "rb")) if binary else vdf.load(open(path))
+
+# 1. The shared library as a library folder, with the apps the desktop lists.
+lf = load(theirs("libraryfolders.vdf"))
+mine_lf = vdf.load(open(mine("steamapps", "libraryfolders.vdf")))
+src = next(v for v in mine_lf["libraryfolders"].values() if v.get("path") == library)
+folders = lf["libraryfolders"]
+entry = next((v for k, v in folders.items() if v.get("path") == library), None)
+if entry is None:
+    key = str(max(int(k) for k in folders.keys() if k.isdigit()) + 1)
+    folders[key] = {"path": library, "label": "", "contentid": src.get("contentid", "0"),
+                    "totalsize": "0", "update_clean_bytes_tally": "0", "time_last_update_verified": "0",
+                    "apps": dict(src.get("apps", {}))}
+    print(f"library: added {library}")
+else:
+    entry["apps"] = dict(src.get("apps", {}))
+    print(f"library: {library} already listed; app list refreshed")
+vdf.dump(lf, open(theirs("libraryfolders.vdf"), "w"), pretty=True)
+
+# 2. Per-game Proton choice.
+cfg = load(theirs("config.vdf"))
+steam_cfg = cfg["InstallConfigStore"]["Software"]["Valve"]["Steam"]
+my_map = vdf.load(open(mine("config", "config.vdf")))["InstallConfigStore"]["Software"]["Valve"]["Steam"].get("CompatToolMapping", {})
+if "CompatToolMapping" not in steam_cfg:
+    steam_cfg["CompatToolMapping"] = {}
+for app, tool in my_map.items():
+    steam_cfg["CompatToolMapping"][app] = tool
+print(f"proton: {len(my_map)} per-game choices")
+vdf.dump(cfg, open(theirs("config.vdf"), "w"), pretty=True)
+
+# 3. Launch options of the desktop's games.
+lc = load(theirs("localconfig.vdf"))
+apps = lc["UserLocalConfigStore"]["Software"]["Valve"]["Steam"].setdefault("apps", {})
+my_apps = vdf.load(open(mine("userdata", user, "config", "localconfig.vdf")))["UserLocalConfigStore"]["Software"]["Valve"]["Steam"]["apps"]
+shared_apps = set(src.get("apps", {}))
+count = 0
+for app in set(my_apps) | shared_apps:
+    opts = my_apps.get(app, {}).get("LaunchOptions") or ""
+    if app in shared_apps:
+        opts = with_shim(opts)
+    if not opts:
+        continue
+    apps.setdefault(app, {})["LaunchOptions"] = portable(opts)
+    count += 1
+print(f"launch options: {count} games ({len(shared_apps)} from the share with the free-space cache)")
+vdf.dump(lc, open(theirs("localconfig.vdf"), "w"), pretty=True)
+
+# 4. Non-Steam shortcuts: the desktop's, plus any only the laptop has.
+sc = vdf.binary_load(open(mine("userdata", user, "config", "shortcuts.vdf"), "rb"))
+ours = list(sc["shortcuts"].values())
+root = os.path.dirname(library)
+for s in ours:
+    key = "LaunchOptions" if "LaunchOptions" in s else "launchoptions"
+    if s.get(key):
+        s[key] = portable(s[key])
+    exe = str(s.get("Exe") or s.get("exe") or "")
+    if root in exe:
+        s[key] = with_shim(s.get(key, ""))
+known = {s.get("appid") for s in ours}
+extra = load(theirs("shortcuts.vdf"), binary=True)
+kept = [s for s in (extra or {}).get("shortcuts", {}).values() if s.get("appid") not in known]
+merged = {"shortcuts": {str(i): s for i, s in enumerate(ours + kept)}}
+vdf.binary_dump(merged, open(theirs("shortcuts.vdf"), "wb"))
+print(f"shortcuts: {len(ours)} from the desktop, {len(kept)} kept from the laptop")
+PY
+
+push() {
+  local name=$1 path=$2
+  rsh "f=$remote_steam/$path; [ -e \"\$f\" ] && cp -a \"\$f\" \"\$f.before-steam-sync-$stamp\"; mkdir -p \"\$(dirname \"\$f\")\""
+  scp -q "$work/$name" "$host:.local/share/Steam/$path"
+}
+push libraryfolders.vdf steamapps/libraryfolders.vdf
+push config.vdf config/config.vdf
+push localconfig.vdf "userdata/$user/config/localconfig.vdf"
+push shortcuts.vdf "userdata/$user/config/shortcuts.vdf"
+say "Steam setup pushed to $host (backups: *.before-steam-sync-$stamp)"

@@ -1,0 +1,618 @@
+#!/usr/bin/env bash
+# Share the games disk with the laptop: install|check|dry-run|uninstall|stream-key.
+# The role in config/machine.json picks the side. server (the desktop) exports
+# each games subvolume over NFSv4 to the laptop only, keeps the desktop awake
+# while it is mounted, and runs a local-only Netdata the laptop streams to.
+# client (the laptop) mounts the shares at the same path on demand, caches what
+# it reads on its own SSD, and streams its Netdata to the desktop.
+# install uses sudo; check, dry-run and stream-key change nothing.
+set -uo pipefail
+
+component_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+action=${1:-check}
+# shellcheck source=../../scripts/lib/machine.sh
+source "$component_dir/../../scripts/lib/machine.sh"
+
+rootfs=${OMARCHY_NAS_ROOTFS:-}          # tests install into a scratch root
+sudo_cmd=${OMARCHY_NAS_SUDO-sudo}
+systemctl_cmd=${OMARCHY_NAS_SYSTEMCTL:-systemctl}
+ufw_cmd=${OMARCHY_NAS_UFW:-ufw}
+pkg_add=${OMARCHY_NAS_PKG_ADD:-}
+aur_add=${OMARCHY_NAS_AUR_ADD:-}
+skip_live=${OMARCHY_NAS_SKIP_LIVE:-0}   # tests: no exportfs/mount/ufw state checks
+
+conf_file=$rootfs/etc/omarchy-nas.conf
+bin_dir=$rootfs/usr/local/bin
+unit_dir=$rootfs/etc/systemd/system
+netdata_dir=$rootfs/etc/netdata
+netdata_cloud=$rootfs/var/lib/netdata/cloud.d/cloud.conf
+nfs_conf=$rootfs/etc/nfs.conf.d/omarchy-nas.conf
+exports_file=$rootfs/etc/exports.d/omarchy-nas.exports
+status_file=$rootfs/run/omarchy-nas/status.json
+plugin_id=erickwendel.games-share
+plugin_dir=${OMARCHY_NAS_PLUGIN_DIR:-$HOME/.config/omarchy/plugins/$plugin_id}
+bar_cmd=${OMARCHY_NAS_BAR:-omarchy}
+cache_image=$rootfs/var/cache/omarchy-nas-fscache.img
+cache_dir=/var/cache/fscache
+cachefilesd_conf=$rootfs/etc/cachefilesd.conf
+
+role=$(machine_role)
+nas_server=$(machine_get nas.server)
+nas_client=$(machine_get nas.client)
+nas_lan=$(machine_get nas.lan 192.168.0.0/24)
+nas_root=$(machine_get nas.root /wdblack_4TB)
+mapfile -t nas_shares < <(machine_get nas.shares)
+cache_gb=$(machine_get nas.cache_gb 200)
+mapfile -t local_tools < <(machine_get nas.local_tools)
+tools_dir=${OMARCHY_NAS_TOOLS_DIR:-$HOME/.local/share/omarchy-nas/steam-tools}
+steam_common=$nas_root/SteamLibrary/steamapps/common
+local_prefixes=$(machine_get nas.local_prefixes true)
+stream_key_config=$(machine_get nas.netdata_stream_key)
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'ERROR nas: %s\n' "$*" >&2; exit 1; }
+same() { [[ -r $2 ]] && cmp -s "$1" "$2"; }
+as_root() { $sudo_cmd "$@"; }
+
+# Write stdin to a root-owned file only when it differs; prints nothing if same.
+put() {
+  local dest=$1 mode=${2:-644} tmp
+  tmp=$(mktemp) || die "mktemp failed"
+  cat >"$tmp"
+  # Some targets (Netdata's state directory) only root can read.
+  if same "$tmp" "$dest" || { [[ ! -r $dest ]] && as_root cmp -s "$tmp" "$dest" 2>/dev/null; }; then
+    rm -f -- "$tmp"; return 0
+  fi
+  as_root install -Dm"$mode" "$tmp" "$dest" || { rm -f -- "$tmp"; die "cannot write $dest"; }
+  rm -f -- "$tmp"
+  say "Wrote ${dest#"$rootfs"}"
+}
+
+# Netdata's access lists take simple patterns, not CIDR: 192.168.0.0/24 -> 192.168.0.*
+lan_pattern() {
+  local net=${nas_lan%/*} bits=${nas_lan#*/} IFS=.
+  read -r a b c _ <<<"$net"
+  case $bits in
+    24) printf '%s.%s.%s.*' "$a" "$b" "$c" ;;
+    16) printf '%s.%s.*' "$a" "$b" ;;
+    8) printf '%s.*' "$a" ;;
+    *) die "nas.lan must be a /8, /16 or /24 network, got $nas_lan" ;;
+  esac
+}
+
+# set_ini FILE SECTION KEY VALUE...: set Netdata-style "key = value" lines in
+# place, keeping everything else (and the file's comments) as it was.
+set_ini() {
+  local file=$1 tmp
+  shift
+  tmp=$(mktemp) || die "mktemp failed"
+  [[ -r $file ]] && cat -- "$file" >"$tmp"
+  python3 - "$tmp" "$@" <<'PY' || die "cannot edit $file"
+import re, sys
+path, args = sys.argv[1], sys.argv[2:]
+lines = open(path).read().splitlines()
+for i in range(0, len(args), 3):
+    section, key, value = args[i:i + 3]
+    want = f"    {key} = {value}"
+    start = next((n for n, l in enumerate(lines) if l.strip() == f"[{section}]"), None)
+    if start is None:
+        lines += ["", f"[{section}]", want]
+        continue
+    end = next((n for n in range(start + 1, len(lines)) if lines[n].lstrip().startswith("[")), len(lines))
+    pat = re.compile(r"^\s*#?\s*" + re.escape(key) + r"\s*=")
+    hit = next((n for n in range(start + 1, end) if pat.match(lines[n])), None)
+    if hit is None:
+        lines.insert(start + 1, want)
+    else:
+        lines[hit] = want
+open(path, "w").write("\n".join(lines).lstrip("\n") + "\n")
+PY
+  put "$file" 644 <"$tmp"
+  rm -f -- "$tmp"
+}
+
+install_packages() {
+  local pkg needed=()
+  for pkg in "$@"; do pacman -Q "$pkg" >/dev/null 2>&1 || needed+=("$pkg"); done
+  ((${#needed[@]})) || return 0
+  say "Installing packages: ${needed[*]}"
+  if [[ -n $pkg_add ]]; then $pkg_add "${needed[@]}"
+  elif command -v omarchy-pkg-add >/dev/null 2>&1; then omarchy-pkg-add "${needed[@]}"
+  else as_root pacman -S --needed --noconfirm "${needed[@]}"
+  fi || die "package installation failed: ${needed[*]}"
+}
+
+install_aur() {
+  local pkg needed=()
+  for pkg in "$@"; do pacman -Q "$pkg" >/dev/null 2>&1 || needed+=("$pkg"); done
+  ((${#needed[@]})) || return 0
+  say "Installing AUR packages: ${needed[*]}"
+  if [[ -n $aur_add ]]; then $aur_add "${needed[@]}"
+  elif command -v omarchy-pkg-aur-add >/dev/null 2>&1; then omarchy-pkg-aur-add "${needed[@]}"
+  else yay -S --needed --noconfirm "${needed[@]}"
+  fi || die "AUR installation failed: ${needed[*]}"
+}
+
+enable_now() { as_root "$systemctl_cmd" enable --now "$@" || die "cannot enable $*"; }
+
+ufw_allow() {
+  local port=$1 why=$2
+  ((skip_live)) && return 0
+  if as_root "$ufw_cmd" status 2>/dev/null | grep -Eq "^${port}/tcp +ALLOW +${nas_lan//./\\.} +# ${why}\$"; then
+    return 0
+  fi
+  as_root "$ufw_cmd" allow from "$nas_lan" to any port "$port" proto tcp comment "$why" >/dev/null \
+    || die "cannot open TCP $port to $nas_lan in ufw"
+  say "ufw: TCP $port open to $nas_lan ($why)"
+}
+
+netdata_common() {
+  # Local only: no Netdata Cloud, no anonymous statistics.
+  printf '[global]\n    enabled = no\n' | put "$netdata_cloud" 644
+  [[ -e $netdata_dir/.opt-out-from-anonymous-statistics ]] \
+    || as_root install -Dm644 /dev/null "$netdata_dir/.opt-out-from-anonymous-statistics"
+}
+
+# The bar plugin and the status helper it polls, on both machines.
+install_bar_plugin() {
+  put "$bin_dir/omarchy-nas-status" 755 <"$component_dir/omarchy-nas-status"
+  if ! diff -rq "$component_dir/plugin" "$plugin_dir" >/dev/null 2>&1; then
+    mkdir -p -- "$plugin_dir" && cp -r -- "$component_dir/plugin/." "$plugin_dir/" || die "cannot install $plugin_dir"
+    say "Installed the Games share bar plugin ($plugin_dir)"
+  fi
+  if command -v "$bar_cmd" >/dev/null 2>&1 && ! grep -q "$plugin_id" "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
+    sleep 2 # the shell picks the new plugin folder up first
+    OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy} "$bar_cmd" bar put "$plugin_id" --section right >/dev/null 2>&1 && say "Put the Games share widget on the bar" \
+      || say "Add the Games share widget to the bar: omarchy bar put $plugin_id --section right"
+  fi
+}
+
+check_bar_plugin() {
+  same "$component_dir/omarchy-nas-status" "$bin_dir/omarchy-nas-status" && ok "status helper installed" \
+    || fail "$bin_dir/omarchy-nas-status missing or outdated"
+  diff -rq "$component_dir/plugin" "$plugin_dir" >/dev/null 2>&1 && ok "bar plugin installed" \
+    || fail "bar plugin missing or outdated: $plugin_dir"
+}
+
+# Netdata 2.x still reports Cloud as "available" with cloud.conf disabled;
+# what matters is that the agent is not claimed and holds no Cloud link.
+netdata_cloud_check() {
+  local aclk
+  if ((skip_live)); then
+    grep -qx '    enabled = no' "$netdata_cloud" 2>/dev/null && ok "Netdata Cloud disabled" || fail "Netdata Cloud not disabled"
+    return
+  fi
+  aclk=$(curl -s --max-time 3 http://localhost:19999/api/v1/aclk) || { fail "Netdata API not answering on :19999"; return; }
+  if [[ $aclk == *'"agent-claimed":false'* && $aclk == *'"online":false'* ]]; then
+    ok "Netdata local only (not claimed, no Cloud connection)"
+  else
+    fail "Netdata is claimed or connected to Netdata Cloud"
+  fi
+}
+
+# Files (Nautilus): ~/wdblack_4TB in Home and in the sidebar, as on the desktop.
+bookmarks_file=${OMARCHY_NAS_BOOKMARKS:-$HOME/.config/gtk-3.0/bookmarks}
+home_link=${OMARCHY_NAS_HOME_LINK:-$HOME/$(basename -- "$nas_root")}
+add_files_bookmark() {
+  if [[ ! -e $home_link && ! -L $home_link ]]; then
+    ln -s -- "$nas_root" "$home_link" && say "Linked $home_link -> $nas_root"
+  fi
+  local entry="file://$home_link $(basename -- "$nas_root")"
+  # An earlier release bookmarked the mount point itself; point it at the link.
+  if [[ -f $bookmarks_file ]] && grep -q "^file://$nas_root\( \|\$\)" "$bookmarks_file"; then
+    sed -i "\\#^file://$nas_root\\( \\|\$\\)#d" "$bookmarks_file"
+  fi
+  grep -qxF "$entry" "$bookmarks_file" 2>/dev/null && return 0
+  mkdir -p -- "$(dirname -- "$bookmarks_file")" && printf '%s\n' "$entry" >>"$bookmarks_file" \
+    && say "Added $home_link to the Files sidebar"
+}
+
+stream_key() {
+  [[ -r $conf_file ]] && sed -n 's/^NAS_STREAM_KEY=//p' "$conf_file"
+}
+
+# ---------------------------------------------------------------- server ----
+
+install_server() {
+  local share key pattern
+  [[ $nas_client != LAPTOP-HOSTNAME.local ]] || die "set nas.client in config/machine.json to the laptop's <hostname>.local"
+  for share in "${nas_shares[@]}"; do
+    [[ -d $rootfs$nas_root/$share ]] || die "share folder is missing: $nas_root/$share"
+  done
+  install_packages nfs-utils netdata
+
+  key=$(stream_key)
+  [[ -n $key ]] || key=$(cat /proc/sys/kernel/random/uuid)
+  {
+    say "# Managed by omarchy-gaming-setup components/nas from config/machine.json"
+    say "NAS_ROLE=server"
+    say "NAS_CLIENT=$nas_client"
+    say "NAS_ROOT=$nas_root"
+    say "NAS_SHARES=\"${nas_shares[*]}\""
+    say "NAS_STREAM_KEY=$key"
+  } | put "$conf_file" 644
+
+  put "$nfs_conf" 644 <"$component_dir/nfs.conf"
+  put "$bin_dir/omarchy-nas-allow" 755 <"$component_dir/omarchy-nas-allow"
+  put "$bin_dir/omarchy-nas-sleep-guard" 755 <"$component_dir/omarchy-nas-sleep-guard"
+  local unit
+  for unit in omarchy-nas-allow.service omarchy-nas-allow.timer omarchy-nas-sleep-guard.service; do
+    put "$unit_dir/$unit" 644 <"$component_dir/$unit"
+  done
+  as_root "$systemctl_cmd" daemon-reload
+
+  ufw_allow 2049 omarchy-nas-nfs
+  ufw_allow 19999 omarchy-nas-netdata
+
+  enable_now nfs-server.service
+  # Fills in the exports when the laptop is on the network, and on every
+  # address change after that.
+  as_root "$systemctl_cmd" start omarchy-nas-allow.service || say "omarchy-nas-allow failed; see journalctl -u omarchy-nas-allow"
+  enable_now omarchy-nas-allow.timer omarchy-nas-sleep-guard.service
+
+  pattern=$(lan_pattern)
+  set_ini "$netdata_dir/netdata.conf" \
+    web "bind to" "*" \
+    web "allow connections from" "localhost $pattern" \
+    web "allow dashboard from" "localhost $pattern" \
+    web "allow streaming from" "$pattern"
+  set_ini "$netdata_dir/stream.conf" \
+    "$key" enabled yes \
+    "$key" "allow from" "$pattern" \
+    "$key" "type" api
+  netdata_common
+  enable_now netdata.service
+  as_root "$systemctl_cmd" restart netdata.service || true
+  install_bar_plugin
+  say "Server ready. The laptop's config/machine.json needs nas.netdata_stream_key = $key"
+}
+
+check_server() {
+  local failures=0 share unit
+  ok() { say "OK   nas: $*"; }
+  fail() { say "FAIL nas: $*"; failures=$((failures + 1)); }
+  [[ -r $conf_file ]] && grep -qx "NAS_CLIENT=$nas_client" "$conf_file" \
+    && ok "server settings for $nas_client" || fail "$conf_file missing or out of date (run install)"
+  same "$component_dir/nfs.conf" "$nfs_conf" && ok "NFSv4-only server settings" || fail "$nfs_conf missing or outdated"
+  for unit in omarchy-nas-allow omarchy-nas-sleep-guard; do
+    same "$component_dir/$unit" "$bin_dir/$unit" && ok "$unit installed" || fail "$bin_dir/$unit missing or outdated"
+  done
+  for unit in omarchy-nas-allow.service omarchy-nas-allow.timer omarchy-nas-sleep-guard.service; do
+    same "$component_dir/$unit" "$unit_dir/$unit" || fail "$unit_dir/$unit missing or outdated"
+  done
+  for unit in nfs-server.service omarchy-nas-allow.timer omarchy-nas-sleep-guard.service netdata.service; do
+    "$systemctl_cmd" is-active --quiet "$unit" && ok "$unit running" || fail "$unit not running"
+  done
+  if [[ -r $exports_file ]]; then
+    for share in "${nas_shares[@]}"; do
+      grep -q "^$nas_root/$share " "$exports_file" || fail "$nas_root/$share not exported"
+    done
+    ok "exports: $(sed -n '1s/.*; //p' "$exports_file")"
+  else
+    say "INFO nas: no exports yet; they appear once $nas_client is on the network"
+  fi
+  netdata_cloud_check
+  check_bar_plugin
+  if [[ -r $status_file ]]; then
+    ok "sleep guard: $(python3 -c 'import json, sys
+s = json.load(open(sys.argv[1]))
+print(len(s["clients"]), "client(s), sleep blocked:", s["sleep_blocked"])' "$status_file")"
+  fi
+  return "$failures"
+}
+
+# ---------------------------------------------------------------- client ----
+
+# Steam's Linux runtimes set up a container on every launch: about 9,000
+# hard links in the runtime's var/ the first time, which takes minutes at Wi-Fi
+# round-trip times. The laptop keeps its own copy of each runtime folder,
+# bind-mounted over the shared path whenever SteamLibrary is mounted, so Steam
+# sees the same paths while that churn stays on the local SSD. Steam updates
+# the copy in place like any other install.
+install_local_tools() {
+  local tool path unit share_unit
+  share_unit=$(mount_unit_name "$nas_root/SteamLibrary" .mount)
+  for tool in "${local_tools[@]}"; do
+    path=$steam_common/$tool
+    if [[ ! -d $tools_dir/$tool ]]; then
+      timeout 30 test -d "$path" || { say "Skipping local $tool: not in the shared library"; continue; }
+      say "Copying $tool to $tools_dir (once)"
+      mkdir -p -- "$tools_dir" && rsync -a --exclude /var/ "$path/" "$tools_dir/$tool/" \
+        || die "cannot copy $path"
+      mkdir -p -- "$tools_dir/$tool/var"
+    fi
+    unit=$(mount_unit_name "$path" .mount)
+    put "$unit_dir/$unit" 644 <<UNIT
+[Unit]
+Description=Laptop-local Steam runtime over the shared $tool
+BindsTo=$share_unit
+After=$share_unit
+
+[Mount]
+What=$tools_dir/$tool
+Where=$path
+Type=none
+Options=bind
+
+[Install]
+WantedBy=$share_unit
+UNIT
+  done
+}
+
+# Each shared game's Proton prefix runs from the laptop's SSD and syncs back
+# in the background; see omarchy-nas-prefixes for why and how.
+install_local_prefixes() {
+  local share_unit
+  share_unit=$(mount_unit_name "$nas_root/SteamLibrary" .mount)
+  put "$bin_dir/omarchy-nas-prefixes" 755 <"$component_dir/omarchy-nas-prefixes"
+  put "$unit_dir/omarchy-nas-prefixes.service" 644 <<UNIT
+[Unit]
+Description=Run the shared games' Proton prefixes from the laptop
+BindsTo=$share_unit
+After=$share_unit
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+TimeoutStopSec=15min
+ExecStart=/usr/local/bin/omarchy-nas-prefixes start
+ExecStop=/usr/local/bin/omarchy-nas-prefixes stop
+
+[Install]
+WantedBy=$share_unit
+UNIT
+  put "$unit_dir/omarchy-nas-prefixes-sync.service" 644 <<UNIT
+[Unit]
+Description=Upload changed Proton prefixes to the desktop
+Requisite=omarchy-nas-prefixes.service
+After=omarchy-nas-prefixes.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/local/bin/omarchy-nas-prefixes sync
+UNIT
+  put "$unit_dir/omarchy-nas-prefixes-sync.timer" 644 <<UNIT
+[Unit]
+Description=Upload changed Proton prefixes to the desktop every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+
+# Wine asks for free space hundreds of times a second while a game loads, and
+# NFS cannot cache that answer; steam-sync preloads this into games played
+# from the share. See statfs-cache.c.
+statfs_lib=${OMARCHY_NAS_STATFS_LIB:-$HOME/.local/lib/omarchy-nas/libstatfs-cache.so}
+install_statfs_cache() {
+  command -v cc >/dev/null || install_packages gcc
+  local tmp
+  tmp=$(mktemp) || die "mktemp failed"
+  cc -O2 -shared -fPIC -o "$tmp" "$component_dir/statfs-cache.c" -ldl || { rm -f -- "$tmp"; die "cannot build statfs-cache.c"; }
+  mkdir -p -- "$(dirname -- "$statfs_lib")"
+  if cmp -s -- "$tmp" "$statfs_lib"; then rm -f -- "$tmp"; else install -m 755 -- "$tmp" "$statfs_lib" && rm -f -- "$tmp" && say "Built $statfs_lib"; fi
+}
+
+mount_unit_name() { systemd-escape --path ${2:+--suffix="${2#.}"} "$1"; }
+
+install_client() {
+  local share path name key=$stream_key_config
+  [[ -n $key ]] || die "set nas.netdata_stream_key in config/machine.json (on the desktop: components/nas/nas.sh stream-key)"
+  install_packages nfs-utils netdata
+  install_aur cachefilesd
+  {
+    say "# Managed by omarchy-gaming-setup components/nas from config/machine.json"
+    say "NAS_ROLE=client"
+    say "NAS_SERVER=$nas_server"
+    say "NAS_ROOT=$nas_root"
+    say "NAS_SHARES=\"${nas_shares[*]}\""
+    say "NAS_USER=$(id -un)"
+  } | put "$conf_file" 644
+
+  # A fixed-size ext4 image holds the cache: cachefilesd only culls by free
+  # space, so a filesystem of its own is what caps it at cache_gb.
+  if [[ ! -e $cache_image ]]; then
+    local avail_gb
+    avail_gb=$(df -BG --output=avail "$(dirname -- "$cache_image")" | tail -1 | tr -dc 0-9)
+    ((avail_gb > cache_gb + 50)) || die "only ${avail_gb}G free for a ${cache_gb}G cache; lower nas.cache_gb"
+    as_root install -d -m755 "$(dirname -- "$cache_image")"
+    as_root touch "$cache_image"
+    as_root chattr +C "$cache_image" 2>/dev/null || true   # no copy-on-write on btrfs
+    as_root fallocate -l "${cache_gb}G" "$cache_image" || die "cannot allocate $cache_image"
+    as_root mkfs.ext4 -q -L omarchy-fscache "$cache_image" || die "cannot format $cache_image"
+    say "Created a ${cache_gb}G cache image at ${cache_image#"$rootfs"}"
+  fi
+  put "$unit_dir/$(mount_unit_name "$cache_dir" .mount)" 644 <<EOF
+[Unit]
+Description=Local cache for the desktop's games disk (FS-Cache)
+
+[Mount]
+What=${cache_image#"$rootfs"}
+Where=$cache_dir
+Type=ext4
+Options=loop,noatime,user_xattr
+
+[Install]
+WantedBy=local-fs.target
+EOF
+  put "$cachefilesd_conf" 644 <<EOF
+# Managed by omarchy-gaming-setup components/nas
+dir $cache_dir
+tag omarchy-nas
+brun 10%
+bcull 7%
+bstop 3%
+frun 10%
+fcull 7%
+fstop 3%
+EOF
+  as_root install -d -m755 "$unit_dir/cachefilesd.service.d"
+  put "$unit_dir/cachefilesd.service.d/omarchy-nas.conf" 644 <<EOF
+[Unit]
+RequiresMountsFor=$cache_dir
+EOF
+
+  # On demand, at the desktop's paths, so its shortcuts and configs work here.
+  # hard: a dropped Wi-Fi link pauses the game instead of corrupting files.
+  # proto=tcp keeps it on IPv4, the only family the desktop's firewall opens.
+  for share in "${nas_shares[@]}"; do
+    path=$nas_root/$share
+    name=$(mount_unit_name "$path" "")
+    # Games stat the same files over and over while loading (MK1: ~160 a
+    # second), and each check is a round trip to the desktop. Game files
+    # rarely change and one machine plays at a time, so keep attributes for a
+    # minute or more and skip the re-check on every open (nocto).
+    put "$unit_dir/$name.mount" 644 <<EOF
+[Unit]
+Description=Desktop games disk: $share
+Wants=network-online.target
+After=network-online.target cachefilesd.service
+
+[Mount]
+What=$nas_server:$path
+Where=$path
+Type=nfs4
+Options=nfsvers=4.2,proto=tcp,hard,timeo=150,retrans=3,noatime,nocto,acregmin=60,acregmax=600,acdirmin=60,acdirmax=600,fsc,_netdev,x-gvfs-show,x-gvfs-name=$share,x-gvfs-icon=drive-harddisk
+TimeoutSec=20
+EOF
+    put "$unit_dir/$name.automount" 644 <<EOF
+[Unit]
+Description=Mount the desktop's $share on first use
+
+[Automount]
+Where=$path
+TimeoutIdleSec=15min
+
+[Install]
+WantedBy=remote-fs.target
+EOF
+  done
+  install_local_tools
+  [[ $local_prefixes == true ]] && install_local_prefixes
+  as_root "$systemctl_cmd" daemon-reload
+  enable_now "$(mount_unit_name "$cache_dir" .mount)" cachefilesd.service
+  for share in "${nas_shares[@]}"; do
+    enable_now "$(mount_unit_name "$nas_root/$share" .automount)"
+  done
+  local tool
+  for tool in "${local_tools[@]}"; do
+    [[ -d $tools_dir/$tool ]] || continue
+    as_root "$systemctl_cmd" enable "$(mount_unit_name "$steam_common/$tool" .mount)" >/dev/null 2>&1
+    as_root "$systemctl_cmd" start "$(mount_unit_name "$steam_common/$tool" .mount)" || say "could not mount the local $tool yet"
+  done
+  if [[ $local_prefixes == true ]]; then
+    as_root "$systemctl_cmd" enable omarchy-nas-prefixes.service >/dev/null 2>&1
+    enable_now omarchy-nas-prefixes-sync.timer
+    as_root "$systemctl_cmd" start --no-block omarchy-nas-prefixes.service || say "omarchy-nas-prefixes did not start; see journalctl -u omarchy-nas-prefixes"
+  fi
+
+  set_ini "$netdata_dir/stream.conf" \
+    stream enabled yes \
+    stream destination "${nas_server}:19999" \
+    stream "api key" "$key"
+  netdata_common
+  enable_now netdata.service
+  as_root "$systemctl_cmd" restart netdata.service || true
+  install_statfs_cache
+  install_bar_plugin
+  add_files_bookmark
+  say "Client ready: the games mount on first use under $nas_root"
+}
+
+check_client() {
+  local failures=0 share path unit
+  ok() { say "OK   nas: $*"; }
+  fail() { say "FAIL nas: $*"; failures=$((failures + 1)); }
+  [[ -e $cache_image ]] && ok "cache image $(du -h --apparent-size "$cache_image" | cut -f1)" || fail "no cache image (run install)"
+  for unit in "$(mount_unit_name "$cache_dir" .mount)" cachefilesd.service netdata.service; do
+    "$systemctl_cmd" is-active --quiet "$unit" && ok "$unit running" || fail "$unit not running"
+  done
+  for share in "${nas_shares[@]}"; do
+    path=$nas_root/$share
+    unit=$(mount_unit_name "$path" .automount)
+    "$systemctl_cmd" is-active --quiet "$unit" && ok "$path mounts on demand" || fail "$unit not active"
+  done
+  local tool
+  for tool in "${local_tools[@]}"; do
+    [[ -d $tools_dir/$tool ]] || continue
+    "$systemctl_cmd" is-enabled --quiet "$(mount_unit_name "$steam_common/$tool" .mount)" \
+      && ok "local $tool bound over the shared copy" || fail "local $tool mount not enabled"
+  done
+  if [[ $local_prefixes == true ]]; then
+    "$systemctl_cmd" is-enabled --quiet omarchy-nas-prefixes.service \
+      && "$systemctl_cmd" is-active --quiet omarchy-nas-prefixes-sync.timer \
+      && ok "game prefixes run from the laptop and sync to the desktop" \
+      || fail "omarchy-nas-prefixes service or its sync timer is not set up"
+  fi
+  [[ -f $statfs_lib ]] && ok "free-space cache built ($statfs_lib)" || fail "free-space cache missing (run install)"
+  check_bar_plugin
+  [[ $(readlink -- "$home_link") == "$nas_root" ]] && grep -q "^file://$home_link " "$bookmarks_file" 2>/dev/null \
+    && ok "Files shows $home_link (Home and sidebar)" || fail "$home_link link or Files bookmark missing"
+  grep -q "destination = ${nas_server}:19999" "$netdata_dir/stream.conf" 2>/dev/null \
+    && ok "Netdata streams to $nas_server" || fail "Netdata does not stream to $nas_server"
+  if ((!skip_live)); then
+    if timeout 25 ls "$nas_root/${nas_shares[0]}" >/dev/null 2>&1; then
+      ok "$nas_root/${nas_shares[0]} readable from $nas_server"
+      grep -q 'fsc' <(findmnt -no OPTIONS "$nas_root/${nas_shares[0]}") && ok "mounted with the local cache (fsc)" \
+        || fail "mounted without fsc"
+    else
+      fail "$nas_root/${nas_shares[0]} not reachable (is the desktop on and awake?)"
+    fi
+  fi
+  return "$failures"
+}
+
+# ------------------------------------------------------------------ main ----
+
+case "$role:$action" in
+  server:install) install_server ;;
+  server:check) check_server ;;
+  server:stream-key)
+    key=$(stream_key)
+    [[ -n $key ]] || die "no stream key yet (run install)"
+    say "$key"
+    ;;
+  server:dry-run)
+    say "Install nfs-utils and netdata; export ${nas_shares[*]} under $nas_root to $nas_client (NFSv4 only)"
+    say "Open TCP 2049 and 19999 to $nas_lan in ufw; block sleep while the laptop has a share mounted"
+    say "Netdata: local only (no Cloud), accepts the laptop's stream"
+    ;;
+  server:uninstall)
+    as_root "$systemctl_cmd" disable --now omarchy-nas-allow.timer omarchy-nas-sleep-guard.service 2>/dev/null
+    as_root rm -f -- "$exports_file" "$nfs_conf" "$bin_dir/omarchy-nas-allow" "$bin_dir/omarchy-nas-sleep-guard" \
+      "$unit_dir/omarchy-nas-allow.service" "$unit_dir/omarchy-nas-allow.timer" "$unit_dir/omarchy-nas-sleep-guard.service"
+    as_root exportfs -ra 2>/dev/null
+    say "Stopped sharing. nfs-server, Netdata and the ufw rules stay; remove them by hand if wanted"
+    ;;
+  client:install) install_client ;;
+  client:check) check_client ;;
+  client:dry-run)
+    say "Install nfs-utils, netdata and cachefilesd (AUR); create a ${cache_gb}G cache image"
+    say "Mount ${nas_shares[*]} from $nas_server on demand at $nas_root (NFSv4.2, hard, fsc)"
+    say "Netdata streams to $nas_server"
+    ;;
+  client:uninstall)
+    as_root "$systemctl_cmd" disable --now omarchy-nas-prefixes-sync.timer omarchy-nas-prefixes.service 2>/dev/null
+    as_root rm -f -- "$bin_dir/omarchy-nas-prefixes" "$unit_dir/omarchy-nas-prefixes.service" \
+      "$unit_dir/omarchy-nas-prefixes-sync.service" "$unit_dir/omarchy-nas-prefixes-sync.timer"
+    for share in "${nas_shares[@]}"; do
+      name=$(mount_unit_name "$nas_root/$share" "")
+      as_root "$systemctl_cmd" disable --now "$name.automount" 2>/dev/null
+      as_root "$systemctl_cmd" stop "$name.mount" 2>/dev/null
+      as_root rm -f -- "$unit_dir/$name.automount" "$unit_dir/$name.mount"
+    done
+    as_root "$systemctl_cmd" daemon-reload
+    say "Shares unmounted and removed. The cache image stays at ${cache_image#"$rootfs"}"
+    ;;
+  *:stream-key) die "stream-key runs on the server" ;;
+  *) die "unknown role or action '$role:$action' (role server|client; install|check|dry-run|uninstall)" ;;
+esac

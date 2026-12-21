@@ -20,6 +20,9 @@ config_file="$repo_dir/config/machine.env"
 # Export the settings so every module sees local overrides.
 # shellcheck source=config/machine.example.env
 set -a; source "$config_file"; set +a
+# Role and skipped modules for this machine (config/machine.json).
+# shellcheck source=scripts/lib/machine.sh
+source "$repo_dir/scripts/lib/machine.sh"
 
 mode=install
 delta_archive=
@@ -68,6 +71,7 @@ case "$mode" in
     ;;
   dry-run)
     echo "Configuration: $config_file"
+    echo "Machine: $machine_json (role $(machine_role)); skipped modules: $(machine_get skip | paste -sd, -)"
     echo "GExtended: UUID=$GEXTENDED_UUID expected_mount=$GEXTENDED_MOUNT (checked only; repair in place with scripts/storage.sh fsck)"
     component Packages; "$repo_dir/scripts/packages.sh" dry-run
     component OpenRGB; "$repo_dir/scripts/openrgb.sh" dry-run
@@ -79,6 +83,7 @@ case "$mode" in
     component Keyboard; "$repo_dir/components/keyboard/keyboard.sh" dry-run
     component "Keyboard wake"; "$repo_dir/components/keyboard-wake/keyboard-wake.sh" dry-run
     component "Lid hibernate"; "$repo_dir/components/lid-hibernate/lid-hibernate.sh" dry-run
+    component "Games disk sharing"; "$repo_dir/components/nas/nas.sh" dry-run
     component "Session restore"; "$repo_dir/components/last-session/last-session.sh" dry-run
     component "Hyprland game rules"
     echo "Install ~/.config/hypr/gaming.lua and displays.lua and require them from hyprland.lua"
@@ -102,6 +107,7 @@ case "$mode" in
     run() {
       local name=$1; shift
       component "$name"
+      if ! module_enabled "$name"; then echo "Skipped on this machine (config/machine.json)"; return 0; fi
       "$@" || failed+=("$name")
     }
     run Packages "$repo_dir/scripts/packages.sh" install
@@ -113,6 +119,7 @@ case "$mode" in
     run Keyboard "$repo_dir/components/keyboard/keyboard.sh" install
     run "Keyboard wake" "$repo_dir/components/keyboard-wake/keyboard-wake.sh" install
     run "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" install
+    run "Games disk sharing" "$repo_dir/components/nas/nas.sh" install
     run "Hyprland game rules" "$repo_dir/components/hypr/install.sh"
     run "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" install
     run "Session restore" "$repo_dir/components/last-session/last-session.sh" install

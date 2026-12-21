@@ -21,6 +21,7 @@ usb_modeswitch=${G923_USB_MODESWITCH:-/usr/bin/usb_modeswitch}
 # Also from the package: lists hid-logitech-dd for mkinitcpio and regenerates
 # the image, which also carries /etc/modprobe.d (modconf hook).
 initramfs_tool=${G923_INITRAMFS_TOOL:-/usr/bin/logi-wheel-initramfs}
+boot_rebuild=${G923_BOOT_REBUILD:-omarchy-boot-rebuild}
 backup_root=${OMARCHY_BACKUP_ROOT:-$HOME/.local/state/omarchy-gaming-setup/backups}
 sudo_cmd=${G923_SUDO-sudo}
 
@@ -79,7 +80,14 @@ remove_legacy() {
 # The options load from the initramfs at boot, so a changed file needs a new image.
 refresh_initramfs() {
   if [[ -x $initramfs_tool ]]; then
-    $sudo_cmd "$initramfs_tool" --force || die "initramfs regeneration failed"
+    # The package's tool runs mkinitcpio -P, which needs presets. Omarchy on
+    # systemd-boot (UKIs, the laptop) has none: there the tool still writes
+    # its mkinitcpio drop-in and Omarchy's own rebuild makes the images.
+    if ! $sudo_cmd "$initramfs_tool" --force; then
+      command -v "$boot_rebuild" >/dev/null 2>&1 || die "initramfs regeneration failed"
+      say "Rebuilding the boot images with $boot_rebuild"
+      $sudo_cmd "$boot_rebuild" || die "initramfs regeneration failed"
+    fi
   else
     say "logitech-trueforce-dkms is not installed; the options apply once it is"
   fi

@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Laptop side: keep each shared game's Proton prefix on the local SSD.
+#
+# Over the network every small file operation waits a round trip, and Steam
+# and Proton do thousands of them before a game starts (Steam's install-script
+# step alone took almost 3 minutes for MK1). So each prefix under
+# SteamLibrary/steamapps/compatdata/<appid> gets a local copy that is
+# bind-mounted over the shared path: Steam and Proton see the same paths but
+# work on the SSD. The shader cache next to it gets an empty local directory:
+# it is specific to each GPU, so it never goes back to the desktop.
+#
+#   start  after SteamLibrary mounts: copy or refresh each prefix, bind it
+#   sync   every minute (timer): upload what changed, including while a game
+#          runs, so the desktop is never far behind; once a game has exited
+#          the next pass uploads its final state. Prefixes the desktop changed
+#          since the last sync are pulled while no game of theirs runs here.
+#          New installs are picked up the same way.
+#   stop   before SteamLibrary unmounts: final upload, then unbind
+#
+# Copies are rsync --update without --delete: a newer file is never
+# overwritten by an older one, and files deleted on one side stay on the other.
+# Only one machine plays at a time, so the two sides do not race on a file.
+set -uo pipefail
+
+conf=${OMARCHY_NAS_CONF:-/etc/omarchy-nas.conf}
+[[ -r $conf ]] || { echo "omarchy-nas-prefixes: missing $conf" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$conf" # NAS_ROOT, NAS_USER
+
+user=${NAS_USER:?NAS_USER missing from $conf}
+home=$(getent passwd "$user" | cut -d: -f6)
+library=${OMARCHY_NAS_LIBRARY:-$NAS_ROOT/SteamLibrary/steamapps}
+# The share as it is underneath the local binds: a plain (non-recursive) bind
+# of compatdata shows the desktop's directories, not the overlays.
+shared=${OMARCHY_NAS_SHARED_VIEW:-/run/omarchy-nas/compatdata}
+local_dir=${OMARCHY_NAS_PREFIX_DIR:-$home/.local/share/omarchy-nas/compatdata}
+shader_dir=${OMARCHY_NAS_SHADER_DIR:-$home/.local/share/omarchy-nas/shadercache}
+state=${OMARCHY_NAS_PREFIX_STATE:-$home/.local/state/omarchy-nas/prefixes}
+mount_cmd=${OMARCHY_NAS_MOUNT:-mount}
+umount_cmd=${OMARCHY_NAS_UMOUNT:-umount}
+mountpoint_cmd=${OMARCHY_NAS_MOUNTPOINT:-mountpoint}
+# setpriv rather than runuser: no PAM session logged on every pass of the timer.
+as_user=${OMARCHY_NAS_AS_USER-setpriv --reuid=$user --regid=$(id -g "$user") --init-groups --}
+
+say() { echo "omarchy-nas-prefixes: $*"; }
+run_user() { $as_user "$@"; }
+copy() { run_user rsync -a --update --no-specials --no-devices "$1/" "$2/"; }
+
+bound() { "$mountpoint_cmd" -q "$library/compatdata/$1"; }
+running() { pgrep -f "AppId=$1( |$)" >/dev/null 2>&1; }
+
+# Steam games of the shared library that have a prefix.
+apps() {
+  local dir id
+  for dir in "$shared"/*/; do
+    id=$(basename -- "$dir")
+    [[ $id =~ ^[0-9]+$ && -f $library/appmanifest_$id.acf && -d $dir/pfx ]] && echo "$id"
+  done
+}
+
+# Wine rewrites user.reg whenever a prefix shuts down, so its time stamp says
+# when a machine last ran the prefix; one stat per game instead of a walk.
+shared_newer() { [[ $shared/$1/pfx/user.reg -nt $state/$1.synced ]]; }
+local_changed() { [[ -n $(find "$local_dir/$1" -newer "$state/$1.synced" -print -quit 2>/dev/null) ]]; }
+
+mark() { run_user touch -- "$state/$1.synced.new"; }
+commit() { run_user mv -f -- "$state/$1.synced.new" "$state/$1.synced"; }
+
+pull() {
+  mark "$1"
+  copy "$shared/$1" "$local_dir/$1" && commit "$1" && say "$1: took the desktop's changes"
+}
+
+push() {
+  mark "$1"
+  copy "$local_dir/$1" "$shared/$1" && commit "$1" && say "$1: uploaded to the desktop"
+}
+
+adopt() {
+  local id=$1
+  running "$id" && return 0 # never swap a prefix under a running game
+  run_user mkdir -p -- "$local_dir/$id" "$state"
+  # Start the local shader cache from the shared one: shaders the laptop
+  # compiled before its first sync (a first launch from the share) are there.
+  if [[ ! -d $shader_dir/$id && -d $library/shadercache/$id ]] && ! "$mountpoint_cmd" -q "$library/shadercache/$id"; then
+    say "$id: copying the shader cache to the laptop (once)"
+    run_user mkdir -p -- "$shader_dir"
+    copy "$library/shadercache/$id" "$shader_dir/$id.tmp" && run_user mv -- "$shader_dir/$id.tmp" "$shader_dir/$id"
+  fi
+  run_user mkdir -p -- "$shader_dir/$id"
+  if [[ ! -e $state/$id.synced ]]; then
+    say "$id: copying the prefix to the laptop (once)"
+    mark "$id"
+    copy "$shared/$id" "$local_dir/$id" && commit "$id" || { say "$id: copy failed; left on the share"; return 1; }
+  elif shared_newer "$id"; then
+    pull "$id" || return 1
+  fi
+  "$mount_cmd" --bind -- "$local_dir/$id" "$library/compatdata/$id" || return 1
+  if [[ -d $library/shadercache/$id ]] && ! "$mountpoint_cmd" -q "$library/shadercache/$id"; then
+    "$mount_cmd" --bind -- "$shader_dir/$id" "$library/shadercache/$id"
+  fi
+  say "$id: prefix runs from the laptop"
+}
+
+start() {
+  mkdir -p -- "$shared"
+  if ! "$mountpoint_cmd" -q "$shared"; then
+    "$mount_cmd" --bind -- "$library/compatdata" "$shared" || { say "cannot see $library/compatdata"; exit 1; }
+  fi
+  # Several at once: small-file copies wait on round trips, not bandwidth.
+  local id jobs=0
+  for id in $(apps); do
+    bound "$id" && continue
+    adopt "$id" &
+    if ((++jobs >= ${OMARCHY_NAS_PREFIX_JOBS:-4})); then wait -n; jobs=$((jobs - 1)); fi
+  done
+  wait
+}
+
+sync_all() {
+  "$mountpoint_cmd" -q "$shared" || exit 0
+  local id
+  for id in $(apps); do
+    if ! bound "$id"; then
+      adopt "$id"
+    elif local_changed "$id"; then
+      push "$id"
+    elif shared_newer "$id" && ! running "$id"; then
+      pull "$id"
+    fi
+  done
+}
+
+stop() {
+  local id
+  for id in $(apps); do
+    bound "$id" || continue
+    local_changed "$id" && push "$id"
+    "$mountpoint_cmd" -q "$library/shadercache/$id" && "$umount_cmd" -l -- "$library/shadercache/$id"
+    "$umount_cmd" -l -- "$library/compatdata/$id"
+  done
+  "$mountpoint_cmd" -q "$shared" && "$umount_cmd" -l -- "$shared"
+  return 0
+}
+
+case ${1:-} in
+  start) start ;;
+  sync) sync_all ;;
+  stop) stop ;;
+  *) echo "usage: omarchy-nas-prefixes start|sync|stop" >&2; exit 2 ;;
+esac

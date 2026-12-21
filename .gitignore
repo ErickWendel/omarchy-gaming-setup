@@ -25,3 +25,4 @@ __pycache__/
 backups/
 reports/
 config/machine.env
+config/machine.json

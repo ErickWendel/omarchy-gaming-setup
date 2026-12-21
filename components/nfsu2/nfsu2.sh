@@ -128,10 +128,23 @@ install_registry() {
   say "Prefix overrides and ReShade Vulkan layer registered"
 }
 
+# The Steam shortcut's launch option runs the wheel wrapper; the G923 path
+# also needs the NFSMW component's uinput bridge beside it.
+bin_dir=${NFSU2_BIN_DIR:-$HOME/.local/bin}
+wrapper_files=("$component_dir/nfsu2-wheel-wrapper" "$component_dir/../nfsmw/nfsmw-wheel-bridge")
+install_wrapper() {
+  local src
+  for src in "${wrapper_files[@]}"; do
+    same "$src" "$bin_dir/$(basename -- "$src")" && continue
+    install -Dm755 "$src" "$bin_dir/$(basename -- "$src")" || { warn "cannot install $src"; return 1; }
+    say "Installed $bin_dir/$(basename -- "$src")"
+  done
+}
+
 install_component() {
   if game_running; then warn "NFSU2 is running; close it and rerun"; return 1; fi
   local failed=() step
-  for step in files dxvk loader registry; do
+  for step in wrapper files dxvk loader registry; do
     "install_$step" || failed+=("$step")
   done
   ((${#failed[@]} == 0)) || { warn "steps that need attention: ${failed[*]}"; return 1; }
@@ -153,6 +166,11 @@ check_component() {
   ok() { printf 'OK   nfsu2: %s\n' "$*"; }
   fail() { printf 'FAIL nfsu2: %s\n' "$*"; failures=$((failures + 1)); }
 
+  local src
+  for src in "${wrapper_files[@]}"; do
+    same "$src" "$bin_dir/$(basename -- "$src")" && ok "$(basename -- "$src") installed" \
+      || fail "$bin_dir/$(basename -- "$src") missing or outdated"
+  done
   if [[ ! -f $game_dir/SPEED2.exe ]]; then fail "game not found: $game_dir"; return "$failures"; fi
   [[ -f $game_dir/reshade32.dll && -d $game_dir/reshade-shaders ]] && ok "Pinnacle of View installed" \
     || fail "Pinnacle of View files missing"
