@@ -103,11 +103,11 @@ On the fresh Omarchy install:
 ### 2. Run setup
 
 ```bash
-git clone https://github.com/ErickWendel/omarchy-gaming-setup.git ~/Downloads/projects/omarchy-gaming-setup
+git clone https://github.com/ErickWendel/omarchy-gaming-setup.git ~/Work/omarchy-gaming-setup
 ```
 
 ```bash
-cd ~/Downloads/projects/omarchy-gaming-setup
+cd ~/Work/omarchy-gaming-setup
 ```
 
 ```bash
