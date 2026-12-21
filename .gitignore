@@ -25,3 +25,8 @@ __pycache__/
 backups/
 reports/
 config/machine.env
+
+# Elgato light certs (minted locally, never committed)
+*.pem
+*.key
+omarchy-elgato/

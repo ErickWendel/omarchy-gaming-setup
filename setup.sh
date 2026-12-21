@@ -82,6 +82,7 @@ case "$mode" in
     component "Elgato Prompter"; "$repo_dir/components/prompter/prompter.sh" dry-run
     component "Session restore"; "$repo_dir/components/last-session/last-session.sh" dry-run
     component "Stream Dock"; "$repo_dir/components/stream-dock/stream-dock.sh" dry-run
+    component "Elgato Key Lights"; "$repo_dir/components/elgato-mk2/elgato-mk2.sh" dry-run
     component "Hyprland game rules"
     echo "Install ~/.config/hypr/gaming.lua and displays.lua and require them from hyprland.lua"
     echo "Remove a duplicate Steam launch from ~/.config/hypr/autostart.lua"
@@ -120,6 +121,7 @@ case "$mode" in
     run "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" install
     run "Session restore" "$repo_dir/components/last-session/last-session.sh" install
     run "Stream Dock" "$repo_dir/components/stream-dock/stream-dock.sh" install
+    run "Elgato Key Lights" "$repo_dir/components/elgato-mk2/elgato-mk2.sh" install
     if component "Stopping Steam" && stop_steam; then
       run Steam "$repo_dir/components/steam/install.sh"
       run PCSX2 "$repo_dir/components/pcsx2/install.sh"

@@ -74,6 +74,7 @@ component "Hyprland and Steam" hyprland_check
 component "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" check
 component "Session restore" "$repo_dir/components/last-session/last-session.sh" check
 component "Stream Dock" "$repo_dir/components/stream-dock/stream-dock.sh" check
+component "Elgato Key Lights" "$repo_dir/components/elgato-mk2/elgato-mk2.sh" check
 component "Steam helper" "$repo_dir/components/steam/helper.sh" check
 component "Steam guest account" "$repo_dir/components/steam-guest/steam-guest.sh" check
 component PCSX2 "$repo_dir/components/pcsx2/check.sh"
