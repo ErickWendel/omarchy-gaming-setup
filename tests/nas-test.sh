@@ -184,4 +184,13 @@ if command -v cc >/dev/null; then
     || fail "statvfs through the cache failed"
 fi
 
+# ---- warm: finds a game by id or name and reads it
+wl="$root/warm/steamapps"; mkdir -p "$wl/common/Some Game/data"
+printf '"AppState"\n{\n\t"name"\t\t"Some Game"\n\t"installdir"\t\t"Some Game"\n}\n' >"$wl/appmanifest_42.acf"
+head -c 3000 /dev/zero >"$wl/common/Some Game/data/a.pak"; : >"$wl/common/Some Game/b.ini"
+warm() { OMARCHY_NAS_CONF=/dev/null OMARCHY_NAS_LIBRARY="$wl" OMARCHY_NAS_CACHE_DIR="$root" "$nas/omarchy-nas-warm" "$@"; }
+warm 42 --max-gb 1 | grep -q "Warmed 2 files" || fail "warm by app id"
+warm "some game" --max-gb 1 | grep -q "Warmed 2 files" || fail "warm by name"
+warm "no such game" --max-gb 1 2>/dev/null && fail "warm accepted an unknown game"
+
 echo "nas tests passed"

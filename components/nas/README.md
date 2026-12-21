@@ -78,6 +78,36 @@ Measured on 2026-12-21, laptop on a cable and the desktop still on Wi-Fi:
 | Game window after launch | none after 4 min | 35 s |
 | Free-space queries in about 3 min | 23,631 | 76 |
 
+### Wi-Fi: the link is the limit, so cache ahead
+
+With both machines on Wi-Fi behind the same router, a plain TCP transfer
+between them gets 34–48 MB/s (every byte crosses the air twice), and NFS
+reads at about 37 MB/s, so the share runs at the link's limit. A larger
+read-ahead did not help; `nconnect=4` (four TCP connections per mount) keeps
+one lost packet from stalling every read. What makes loads fast over Wi-Fi is
+not reading the network at all: the 200 GB FS-Cache keeps whatever a game
+read, and `omarchy-nas-warm` fills it ahead of time.
+
+Cyberpunk 2077 over Wi-Fi only (2026-12-21):
+
+| Launch | Read from the desktop | Window / title screen |
+|---|---|---|
+| Cold | 1.4 GB at 11–16 MB/s (small reads, one round trip each) | window at 137 s, save loaded at about 3.4 min |
+| Warm (FS-Cache) | 6 MB | title screen at about 41 s |
+
+The first 27 s of either launch is Steam checking shader downloads with
+Valve (`CheckShaderDepotManifest`), not the share.
+
+```bash
+omarchy-nas-warm "Cyberpunk"        # by name, app id or folder
+omarchy-nas-warm 1971870 --max-gb 40
+```
+
+It reads the smallest files first, at idle priority, until the cache would
+drop below 10% free. Warming 1.9 GB took 67 s over Wi-Fi, and reading it again
+took 2 s. MK1 (163 GB) does not fit whole beside other games; pass
+`--max-gb`.
+
 The slow-storage warning that blocked MK1's online play is gone. The
 benchmark holds MK1's 60 FPS cap on Ultra with the 5080 at about 47% load and
 100 W of 175 W, so the fans stay quiet.

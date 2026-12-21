@@ -346,6 +346,7 @@ install_local_prefixes() {
   local share_unit
   share_unit=$(mount_unit_name "$nas_root/SteamLibrary" .mount)
   put "$bin_dir/omarchy-nas-prefixes" 755 <"$component_dir/omarchy-nas-prefixes"
+  put "$bin_dir/omarchy-nas-warm" 755 <"$component_dir/omarchy-nas-warm"
   put "$unit_dir/omarchy-nas-prefixes.service" 644 <<UNIT
 [Unit]
 Description=Run the shared games' Proton prefixes from the laptop
@@ -471,6 +472,8 @@ EOF
     # second), and each check is a round trip to the desktop. Game files
     # rarely change and one machine plays at a time, so keep attributes for a
     # minute or more and skip the re-check on every open (nocto).
+    # nconnect=4: four TCP connections, so one lost Wi-Fi packet does not stall
+    # every read behind it.
     put "$unit_dir/$name.mount" 644 <<EOF
 [Unit]
 Description=Desktop games disk: $share
@@ -481,7 +484,7 @@ After=network-online.target cachefilesd.service
 What=$nas_server:$path
 Where=$path
 Type=nfs4
-Options=nfsvers=4.2,proto=tcp,hard,timeo=150,retrans=3,noatime,nocto,acregmin=60,acregmax=600,acdirmin=60,acdirmax=600,fsc,_netdev,x-gvfs-show,x-gvfs-name=$share,x-gvfs-icon=drive-harddisk
+Options=nfsvers=4.2,proto=tcp,nconnect=4,hard,timeo=150,retrans=3,noatime,nocto,acregmin=60,acregmax=600,acdirmin=60,acdirmax=600,fsc,_netdev,x-gvfs-show,x-gvfs-name=$share,x-gvfs-icon=drive-harddisk
 TimeoutSec=20
 EOF
     put "$unit_dir/$name.automount" 644 <<EOF

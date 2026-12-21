@@ -25,6 +25,10 @@ LOADS = os.environ.get(
     "OMARCHY_NAS_LOADS", os.path.expanduser("~/.local/state/omarchy-nas/loads.log"))
 # A game counts as loading until it has read less than this for IDLE seconds.
 ACTIVE_BPS = 1024 * 1024
+# Reads served by the laptop's cache never touch the network, so the game's
+# own read rate counts too; above this it is still loading (gameplay streams
+# far less).
+ACTIVE_LOCAL_BPS = 20 * 1024 * 1024
 IDLE = 20
 
 
@@ -132,8 +136,32 @@ def running_game():
         except (OSError, StopIteration, ValueError, IndexError):
             continue
         if appid.isdigit() and (best is None or started > best[1]):
-            best = (appid, started)
+            best = (appid, started, int(pid))
     return best
+
+
+def tree_reads(top):
+    """Bytes read (rchar: disk, cache and pipes) by a process and its children."""
+    children = {}
+    for pid in os.listdir(PROC):
+        if not pid.isdigit():
+            continue
+        try:
+            ppid = int(open(os.path.join(PROC, pid, "stat")).read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(pid))
+    total, todo = 0, [top]
+    while todo:
+        pid = todo.pop()
+        todo.extend(children.get(pid, []))
+        try:
+            for line in open(os.path.join(PROC, str(pid), "io")):
+                if line.startswith("rchar:"):
+                    total += int(line.split()[1])
+        except (OSError, ValueError):
+            pass
+    return total
 
 
 def game_name(root, appid):
@@ -166,15 +194,18 @@ def track_game(root, read, rate_now):
             state.pop("game", None)
             save_state(state)
         return None
-    appid, started = game
+    appid, started, reaper = game
     now = time.time()
+    local_rate = rate("game-local", tree_reads(reaper))
     if track.get("appid") != appid or abs(track.get("started", 0) - started) > 2:
         track = {"appid": appid, "started": started, "read0": read, "active": now,
                  "name": game_name(root, appid), "logged": False}
         if now - started > IDLE and rate_now < ACTIVE_BPS:
             # First seen after it loaded (the bar started late): no load time.
             track.update(active=started - IDLE, logged=True, late=True)
-    if rate_now >= ACTIVE_BPS:
+    if track["name"].startswith("App "):  # a shortcut's window may come later
+        track["name"] = game_name(root, appid)
+    if rate_now >= ACTIVE_BPS or local_rate >= ACTIVE_LOCAL_BPS:
         track["active"] = now
     loading = now - track["active"] < IDLE
     load_seconds = int(track["active"] - started)
