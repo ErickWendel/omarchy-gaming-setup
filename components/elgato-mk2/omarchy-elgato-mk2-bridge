@@ -206,19 +206,34 @@ class _WS:
             pass
 
 
+# A single warm WebSocket is reused across requests. The TLS + WS handshake
+# costs ~1s, so opening one per call made a two-call widget poll (accessory-info
+# + lights) brush the client's timeout and the light flap to "unreachable". A
+# kept-open connection answers in tens of ms, like the light's own clients. The
+# lock serializes the request/response exchange over the shared socket.
+_conn_lock = threading.Lock()
+_conn: "_WS | None" = None
+
+
 def call_light(method: str, params: dict | None = None) -> dict | None:
-    """One RPC against the current light, with a single reconnect retry."""
+    """One RPC against the current light over the warm connection.
+
+    Retries once on a dead/stale socket by reconnecting; a second failure is
+    raised so the handler reports the light as unreachable.
+    """
+    global _conn
     last: Exception | None = None
-    for _ in range(2):
-        ws = None
-        try:
-            ws = _WS(light_host())
-            return ws.rpc(method, params)
-        except (OSError, ssl.SSLError, ConnectionError, TimeoutError, RuntimeError) as exc:
-            last = exc
-        finally:
-            if ws is not None:
-                ws.close()
+    with _conn_lock:
+        for _ in range(2):
+            try:
+                if _conn is None:
+                    _conn = _WS(light_host())
+                return _conn.rpc(method, params)
+            except (OSError, ssl.SSLError, ConnectionError, TimeoutError, RuntimeError) as exc:
+                last = exc
+                if _conn is not None:
+                    _conn.close()
+                    _conn = None  # force a fresh connection on the retry
     assert last is not None
     raise last
 
