@@ -9,7 +9,7 @@ worked with Steam Input disabled. Delta's window-at-login cause was fixed on
 Apply the reviewed user-level configuration from a terminal:
 
 ```bash
-cd ~/Downloads/projects/omarchy-gaming-setup
+cd ~/Work/omarchy-gaming-setup
 ./setup.sh
 ```
 
