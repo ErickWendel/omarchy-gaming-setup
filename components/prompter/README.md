@@ -32,6 +32,26 @@ To use it, open QPrompt from the app launcher, move its window to the Prompter
 and make it fullscreen. If the text reads backwards on the glass, flip it in
 QPrompt's **Orientation** menu.
 
+## Turning the screen off
+
+The **Prompter screen** bar widget (`erickwendel.prompter`, right side of the
+bar) turns the Prompter's screen off and on with a click. It runs
+`omarchy-prompter-screen toggle`, which disables the Prompter's Hyprland output:
+DisplayLink stops sending and the Prompter's backlight goes off. Turning it back
+on gives the output its preferred mode again, and `displays.lua` lines it up to
+the right of the other monitors. The icon is dimmed and crossed out while the
+screen is off, and the widget hides itself while the Prompter is unplugged. It
+updates on Hyprland's monitor events, with no polling.
+
+```bash
+omarchy-prompter-screen status   # on, off or absent
+omarchy-prompter-screen off
+omarchy-prompter-screen on
+```
+
+The output comes back on by itself at the next login, or when Hyprland reloads
+its config.
+
 ```bash
 components/prompter/prompter.sh install  # sudo
 components/prompter/prompter.sh check
@@ -39,7 +59,9 @@ components/prompter/prompter.sh check
 
 Verified 2026-12-21: evdi 1.15.1 built for kernels 7.3.10-1-omarchy and
 7.3.6-arch1-2, DisplayLink 6.4, the Prompter appeared as `DVI-I-1`
-1024x600@60, and QPrompt (Flatpak 2.0.3) ran fullscreen on it.
+1024x600@60, and QPrompt (Flatpak 2.0.3) ran fullscreen on it. Disabling the
+output turned the Prompter fully dark (backlight off), and enabling it brought
+it back at 1024x600.
 
 `displaylink` requires `evdi<1.16`, so an evdi update past 1.15 has to wait
 for a matching `displaylink` release in the AUR. After a kernel update, DKMS
