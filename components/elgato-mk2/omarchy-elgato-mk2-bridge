@@ -9,7 +9,7 @@ serves the *old* REST shapes on 127.0.0.1 and translates each call into a
 JSON-RPC request over the mTLS WebSocket to the real light, so an unmodified
 HTTP client sees an ordinary Key Light.
 
-    HTTP client ──http──▶ this bridge (127.0.0.1:9124) ──mTLS/wss──▶ light :9123
+    HTTP client ──http──▶ this bridge (127.0.0.1:9123) ──mTLS/wss──▶ light :9123
 
 Only the Python 3 standard library is used, so the component stays a copy-in
 with no build step and no pip install. The WebSocket client is a minimal
@@ -17,7 +17,7 @@ RFC 6455 client (client-masked text frames, single request/response) rather
 than a dependency.
 
 Configuration (all optional, via environment):
-  OMARCHY_ELGATO_MK2_LISTEN  host:port to bind            (default 127.0.0.1:9124)
+  OMARCHY_ELGATO_MK2_LISTEN  host:port to bind            (default 127.0.0.1:9123)
   OMARCHY_ELGATO_MK2_HOST    light address, skips mDNS    (default: auto-discover)
   OMARCHY_ELGATO_MK2_CERTS   dir with client-chain.pem +
                              client.key                   (default ~/.local/share/omarchy-elgato/certs)
@@ -325,7 +325,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    listen = os.environ.get("OMARCHY_ELGATO_MK2_LISTEN", "127.0.0.1:9124")
+    # Default to loopback :9123, the standard Elgato port. The nille widget
+    # drops the port from a host when it *writes* (set/firmware), sending the
+    # bare host which then defaults to 9123 — so a bridge on any other port
+    # reads fine but never turns the light on. Keep it on 9123.
+    listen = os.environ.get("OMARCHY_ELGATO_MK2_LISTEN", "127.0.0.1:9123")
     host, _, port = listen.partition(":")
     for name in ("client-chain.pem", "client.key"):
         if not os.path.isfile(os.path.join(CERT_DIR, name)):
@@ -333,7 +337,7 @@ def main() -> int:
                 f"missing {name} in {CERT_DIR}; run the component install to mint it\n"
             )
             return 1
-    server = ThreadingHTTPServer((host or "127.0.0.1", int(port or 9124)), Handler)
+    server = ThreadingHTTPServer((host or "127.0.0.1", int(port or 9123)), Handler)
     server.daemon_threads = True
     sys.stderr.write(f"elgato-mk2 bridge on http://{host}:{port} -> MK.2 :{LIGHT_PORT}\n")
     try:

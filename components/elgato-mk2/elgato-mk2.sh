@@ -19,7 +19,7 @@ component_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 # Machine-specific values (optional; sane defaults below). setup.sh exports
 # these from config/machine.env; standalone runs can export them too.
-LISTEN="${ELGATO_MK2_LISTEN:-127.0.0.1:9124}"
+LISTEN="${ELGATO_MK2_LISTEN:-127.0.0.1:9123}"
 MK2_HOST="${ELGATO_MK2_HOST:-}"               # empty => auto-discover via mDNS
 APP_ZIP="${ELGATO_MACOS_APP_ZIP:-}"           # empty => download pinned build
 HTTP_LIGHTS="${ELGATO_HTTP_LIGHTS:-}"         # empty => auto-discover .local names
@@ -85,7 +85,7 @@ dry_run() {
   say "  listen: $LISTEN; MK.2: ${MK2_HOST:-auto-discover via mDNS}"
   say "Would install+enable the $plugin_id bar widget"
   local http; http=$(discover_http_lights)
-  say "Would point the widget at: ${HTTP_LIGHTS:-${http:-<none found>}}, $LISTEN"
+  say "Would point the widget at: ${HTTP_LIGHTS:-${http:-<none found>}}, ${LISTEN%%:*}"
 }
 
 # ------------------------------------------------------------------- install
@@ -93,8 +93,19 @@ dry_run() {
 configure_widget_hosts() {
   local http="$HTTP_LIGHTS"
   [[ -n $http ]] || http=$(discover_http_lights)
-  local hosts="$LISTEN"
-  [[ -n $http ]] && hosts="$http, $LISTEN"
+  # The nille widget keeps the port when it READS state, but drops it when it
+  # WRITES (set/firmware) -- it sends the bare host, which then defaults to
+  # 9123. So the widget host must omit the port and the bridge must listen on
+  # 9123, or the toggle can never turn the light on. Warn loudly otherwise.
+  local bridge_host="${LISTEN%%:*}" bridge_port="${LISTEN##*:}"
+  if [[ "$bridge_port" != "9123" ]]; then
+    say "  WARNING: bridge port is $bridge_port, not 9123 -- the widget's"
+    say "           on/off toggle will fail (it writes to :9123). Set"
+    say "           ELGATO_MK2_LISTEN to a 127.0.0.1:9123 address."
+    bridge_host="$LISTEN"
+  fi
+  local hosts="$bridge_host"
+  [[ -n $http ]] && hosts="$http, $bridge_host"
   CONFIG="$HOME/.config/omarchy/shell.json" PID="$plugin_id" HOSTS="$hosts" \
   python3 - <<'PY'
 import json, os

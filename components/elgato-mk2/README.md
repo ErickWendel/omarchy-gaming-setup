@@ -17,7 +17,7 @@ Two generations, two transports:
   component adds a localhost bridge so the same widget can control it.
 
 ```
-bar widget ──http──▶ 127.0.0.1:9124 (bridge) ──mTLS / wss──▶ MK.2 :9123
+bar widget ──http──▶ 127.0.0.1:9123 (bridge) ──mTLS / wss──▶ MK.2 :9123
            └──http──────────────────────────▶ older light :9123
 ```
 
@@ -84,7 +84,7 @@ components/elgato-mk2/elgato-mk2.sh check
 Set these in `config/machine.env` (see `config/machine.example.env`):
 
 - `ELGATO_MK2_LISTEN` — loopback `host:port` the bridge serves (default
-  `127.0.0.1:9124`). The widget's "Light addresses" points here.
+  `127.0.0.1:9123`). The widget's "Light addresses" points here.
 - `ELGATO_MK2_HOST` — a fixed MK.2 address to skip mDNS discovery.
 - `ELGATO_MACOS_APP_ZIP` — a local macOS app zip to mint from instead of
   downloading.
@@ -116,6 +116,13 @@ caching the address for 60 s.
 - **`check` says the bridge can't reach the MK.2**: make sure the light is
   powered and on the same network. `journalctl --user -u
   omarchy-elgato-mk2-bridge` shows the daemon's log.
+- **Widget shows the MK.2 as reachable but its toggle won't turn it on**: the
+  bridge must listen on port **9123**. When the nille widget *writes*
+  (on/off, brightness, temperature) it drops the port from the host and falls
+  back to the default 9123, even though it keeps the port when it *reads*
+  state. A bridge on any other port reads fine but silently fails every write.
+  Keep `ELGATO_MK2_LISTEN` on `127.0.0.1:9123` and the widget host portless
+  (just `127.0.0.1`).
 - **Cert expired / light replaced**: `components/elgato-mk2/mint-cert --force`.
 - **Widget shows the light by IP, not a name**: the MK.2 ships an empty display
   name; the bridge substitutes its product name. Rename it from the widget to
