@@ -33,6 +33,15 @@ case "\$1 \$2" in
 esac
 O
 chmod +x "$root/omarchy"
+cat >"$root/systemctl" <<S
+#!/usr/bin/env bash
+case "\$2" in
+  is-enabled) [[ -e "$root/unit-on" ]] ;;
+  enable) touch "$root/unit-on" ;;
+  disable) rm -f "$root/unit-on" ;;
+esac
+S
+chmod +x "$root/systemctl"
 printf '#!/bin/sh\n' >"$root/udevadm"; chmod +x "$root/udevadm"; export PATH="$root:$PATH"
 : >"$root/installer.msi"
 mkdir -p "$root/sys/class/hidraw/hidraw9/device"
@@ -46,7 +55,8 @@ export STREAM_DOCK_MSI="$root/installer.msi" STREAM_DOCK_PREFIX="$root/prefix" \
   STREAM_DOCK_SUDO=true STREAM_DOCK_WINE="$root/wine" STREAM_DOCK_SYSFS="$root/sys" STREAM_DOCK_DEV="$root/dev" \
   STREAM_DOCK_CTL_DST="$root/bin/omarchy-stream-dock-ctl" \
   STREAM_DOCK_PLUGIN_DST="$root/plugins/erickwendel.stream-dock" \
-  STREAM_DOCK_OMARCHY="$root/omarchy" STREAM_DOCK_SHELL=true
+  STREAM_DOCK_OMARCHY="$root/omarchy" STREAM_DOCK_SHELL=true \
+  STREAM_DOCK_SYSTEMCTL="$root/systemctl" STREAM_DOCK_UNIT_DST="$root/units/stream-dock.service"
 
 "$script" check >/dev/null && fail "check passed before install"
 "$script" dry-run >/dev/null
@@ -57,12 +67,14 @@ grep -q 'Installed Stream Dock' "$root/out" || fail "MSI was not run"
 grep -q 'hidraw9' "$root/out" || fail "dock not detected"
 [[ -x $STREAM_DOCK_BIN_DST && -f $STREAM_DOCK_DESKTOP_DST && -f $STREAM_DOCK_RULE_DST ]] || fail "files not installed"
 [[ -x $STREAM_DOCK_CTL_DST && -f $STREAM_DOCK_PLUGIN_DST/BarWidget.qml && -e $root/plugin-on ]] || fail "bar widget not installed"
+[[ -f $STREAM_DOCK_UNIT_DST && -e $root/unit-on ]] || fail "login service not installed and enabled"
 STREAM_DOCK_SUDO= "$script" install >/dev/null || fail "reinstall failed"
 [[ $(wc -l <"$root/prefix/msi-runs") == 1 ]] || fail "MSI ran again on reinstall"
 [[ $(grep -c ShowSystray "$root/prefix/user.reg") == 1 ]] || fail "tray setting written twice"
 STREAM_DOCK_SUDO= "$script" uninstall >/dev/null
 [[ ! -e $STREAM_DOCK_BIN_DST && ! -e $STREAM_DOCK_RULE_DST && -d $root/prefix ]] || fail "uninstall wrong"
 [[ ! -e $STREAM_DOCK_CTL_DST && ! -e $STREAM_DOCK_PLUGIN_DST && ! -e $root/plugin-on ]] || fail "bar widget left after uninstall"
+[[ ! -e $STREAM_DOCK_UNIT_DST && ! -e $root/unit-on ]] || fail "login service left after uninstall"
 
 # omarchy-stream-dock-ctl status: no window and no process means stopped and
 # hidden; the dock is found by its HID_ID.
