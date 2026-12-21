@@ -230,8 +230,8 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "omarchy-elgato-mk2-bridge"
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):  # quiet; the service journal is enough
-        pass
+    def log_message(self, fmt, *args):  # one concise line per request, to the journal
+        sys.stderr.write("%s %s\n" % (self.command, self.path))
 
     def _json(self, status: int, obj) -> None:
         body = json.dumps(obj).encode()
