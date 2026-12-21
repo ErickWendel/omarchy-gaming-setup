@@ -1,0 +1,18 @@
+[Unit]
+Description=Omarchy Elgato Key Light Air MK.2 localhost bridge (mTLS WebSocket -> HTTP)
+Documentation=https://github.com/ErickWendel/omarchy-gaming-setup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/omarchy-elgato-mk2-bridge
+Environment=OMARCHY_ELGATO_MK2_LISTEN=127.0.0.1:9123
+# OMARCHY_ELGATO_MK2_HOST is left unset so the bridge auto-discovers the MK.2
+# over mDNS; set it here to a fixed address to skip discovery.
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

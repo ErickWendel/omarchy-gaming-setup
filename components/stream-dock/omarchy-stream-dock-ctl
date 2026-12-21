@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Show, hide and report on the Stream Dock app:
+# status|toggle|show|hide|start-hidden|quit.
+# Hidden means its window sits in the special workspace "streamdock", the way
+# the macOS app lives in the menu bar. Installed by components/stream-dock; the
+# erickwendel.stream-dock bar widget calls it.
+# start-hidden starts the app with its windows already in the special
+# workspace, so nothing flashes on screen; stream-dock.service runs it at login.
+# status prints JSON: {"running":bool,"hidden":bool,"connected":bool}; hidden
+# includes a closed window.
+set -uo pipefail
+
+prefix=${STREAM_DOCK_PREFIX:-$HOME/.local/share/stream-dock/prefix}
+class=${STREAM_DOCK_CLASS:-streamdock.exe}
+hyprctl_cmd=${STREAM_DOCK_HYPRCTL:-hyprctl}
+launcher=${STREAM_DOCK_LAUNCHER:-omarchy-stream-dock}
+sysfs=${STREAM_DOCK_SYSFS:-/sys}
+special=special:streamdock
+
+# The main window's address and workspace name, as "<address> <workspace>".
+# Stream Dock's window is the largest one of its class (tooltips and the Wine
+# tray stand-in are small).
+window() {
+  "$hyprctl_cmd" clients -j 2>/dev/null |
+    jq -r --arg c "$class" '[.[] | select(.class == $c)] | max_by(.size[0] * .size[1]) // empty | "\(.address) \(.workspace.name)"'
+}
+running() { pgrep -u "$(id -u)" -f 'StreamDock\.exe' >/dev/null; }
+connected() {
+  local d
+  for d in "$sysfs"/class/hidraw/hidraw*; do
+    grep -qi '^HID_ID=0003:00005548:' "$d/device/uevent" 2>/dev/null && return 0
+  done
+  return 1
+}
+dispatch() { "$hyprctl_cmd" dispatch "$1" >/dev/null; }
+move() { # address, workspace
+  [[ $1 =~ ^0x[0-9a-f]+$ ]] || { echo "unexpected window address: $1" >&2; return 1; }
+  dispatch "hl.dsp.window.move({ workspace = \"$2\", follow = false, window = \"address:$1\" })"
+}
+show() {
+  local address ws i
+  read -r address _ < <(window)
+  if [[ -z ${address:-} ]]; then
+    # Not running, or running with its window closed: Stream Dock allows one
+    # copy, and starting it again brings back the running one's window.
+    setsid -f "$launcher" >/dev/null 2>&1
+    for ((i = 0; i < 60; i++)); do
+      sleep 0.25
+      read -r address _ < <(window)
+      [[ -n ${address:-} ]] && break
+    done
+    [[ -n ${address:-} ]] || return 0
+  fi
+  ws=$("$hyprctl_cmd" activeworkspace -j | jq -r '.id')
+  [[ $ws =~ ^-?[0-9]+$ ]] || { echo "unexpected workspace: $ws" >&2; return 1; }
+  move "$address" "$ws" && dispatch "hl.dsp.focus({ window = \"address:$address\" })"
+}
+# A named Hyprland window rule sends the splash screen and main window to the
+# special workspace as they open; it is removed once the main window is there,
+# so later starts from the launcher or the bar widget open normally.
+rule=omarchy_stream_dock_hidden
+start_hidden() {
+  local address i
+  if running; then hide; return 0; fi
+  "$hyprctl_cmd" eval "hl.window_rule({ name = \"$rule\", enabled = true, match = { class = \"^(streamdock|splashscreen)\\\\.exe\$\" }, workspace = \"$special silent\" })" >/dev/null ||
+    { echo "cannot add the Hyprland window rule" >&2; return 1; }
+  trap '"$hyprctl_cmd" eval "hl.window_rule({ name = \"$rule\", enabled = false })" >/dev/null' EXIT
+  setsid -f "$launcher" >/dev/null 2>&1
+  for ((i = 0; i < 240; i++)); do
+    sleep 0.25
+    read -r address _ < <(window)
+    [[ -n ${address:-} ]] && break
+  done
+  [[ -n ${address:-} ]] || { echo "Stream Dock opened no window within 60 s" >&2; return 1; }
+  hide
+}
+hide() {
+  local address
+  read -r address _ < <(window)
+  [[ -n ${address:-} ]] && move "$address" "$special"
+}
+
+case ${1:-status} in
+  status)
+    read -r address ws < <(window)
+    # A closed window counts as hidden: the app keeps running without one.
+    jq -cn --argjson r "$(running && echo true || echo false)" \
+      --argjson h "$([[ -z ${address:-} || ${ws:-} == "$special" ]] && echo true || echo false)" \
+      --argjson c "$(connected && echo true || echo false)" \
+      '{running: $r, hidden: $h, connected: $c}'
+    ;;
+  show) show ;;
+  hide) hide ;;
+  start-hidden) start_hidden ;;
+  toggle)
+    read -r address ws < <(window)
+    if [[ -z ${address:-} || ${ws:-} == "$special" ]]; then show; else hide; fi
+    ;;
+  quit) WINEPREFIX=$prefix wineserver -k 2>/dev/null; exit 0 ;;
+  *) echo "usage: $0 status|toggle|show|hide|start-hidden|quit" >&2; exit 2 ;;
+esac

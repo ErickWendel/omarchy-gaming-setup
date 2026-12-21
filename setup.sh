@@ -84,7 +84,10 @@ case "$mode" in
     component "Keyboard wake"; "$repo_dir/components/keyboard-wake/keyboard-wake.sh" dry-run
     component "Lid hibernate"; "$repo_dir/components/lid-hibernate/lid-hibernate.sh" dry-run
     component "Games disk sharing"; "$repo_dir/components/nas/nas.sh" dry-run
+    component "Elgato Prompter"; "$repo_dir/components/prompter/prompter.sh" dry-run
     component "Session restore"; "$repo_dir/components/last-session/last-session.sh" dry-run
+    component "Stream Dock"; "$repo_dir/components/stream-dock/stream-dock.sh" dry-run
+    component "Elgato Key Lights"; "$repo_dir/components/elgato-mk2/elgato-mk2.sh" dry-run
     component "Hyprland game rules"
     echo "Install ~/.config/hypr/gaming.lua and displays.lua and require them from hyprland.lua"
     echo "Remove a duplicate Steam launch from ~/.config/hypr/autostart.lua"
@@ -120,9 +123,12 @@ case "$mode" in
     run "Keyboard wake" "$repo_dir/components/keyboard-wake/keyboard-wake.sh" install
     run "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" install
     run "Games disk sharing" "$repo_dir/components/nas/nas.sh" install
+    run "Elgato Prompter" "$repo_dir/components/prompter/prompter.sh" install
     run "Hyprland game rules" "$repo_dir/components/hypr/install.sh"
     run "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" install
     run "Session restore" "$repo_dir/components/last-session/last-session.sh" install
+    run "Stream Dock" "$repo_dir/components/stream-dock/stream-dock.sh" install
+    run "Elgato Key Lights" "$repo_dir/components/elgato-mk2/elgato-mk2.sh" install
     if component "Stopping Steam" && stop_steam; then
       run Steam "$repo_dir/components/steam/install.sh"
       run PCSX2 "$repo_dir/components/pcsx2/install.sh"
