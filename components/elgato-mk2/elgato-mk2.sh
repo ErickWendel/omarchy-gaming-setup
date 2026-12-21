@@ -165,12 +165,15 @@ install_all() {
   fi
   omarchy-plugin-enable "$plugin_id" --section right >/dev/null 2>&1 || true
 
-  # 4. Point the widget at both lights and reload the shell.
+  # 4. Point the widget at both lights and restart the shell. A running widget
+  #    binds its inline settings at creation, so reloadConfig alone does not pick
+  #    up a changed host list; restarting the shell reloads it cleanly.
   say "Pointing the widget at the lights..."
   configure_widget_hosts
-  if have omarchy-shell; then
-    omarchy-shell shell reloadConfig >/dev/null 2>&1 ||
-      omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || true
+  if have omarchy-restart-shell; then
+    omarchy-restart-shell >/dev/null 2>&1 || true
+  elif have omarchy-shell; then
+    omarchy-shell shell reloadConfig >/dev/null 2>&1 || true
   fi
 
   # 5. Smoke test.
