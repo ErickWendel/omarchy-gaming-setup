@@ -143,7 +143,9 @@ Steam on the laptop (same account) follows the desktop's on its own. Every
 writes its Steam setup into the share, at
 `/wdblack_4TB/SteamLibrary/.omarchy-nas/steam`: the shared library's game
 list, the per-game Proton choices, launch options, non-Steam shortcuts and
-their artwork, and `compatibilitytools.d`. An export that finds nothing new
+their artwork, `compatibilitytools.d`, and the app-launcher entries Steam
+made for the shared games (`~/.local/share/applications`, with their
+`steam_icon_<id>` icons). An export that finds nothing new
 takes about 0.3 s and changes nothing.
 
 On the laptop, `omarchy-nas-steam-pull.timer` checks a minute after login and
@@ -160,6 +162,10 @@ for the next check. What it applies:
   and the free-space cache preload on every game from the share.
 - The desktop's shortcuts and artwork. Shortcuts made on the laptop stay; one
   the desktop deleted goes.
+- The desktop's app-launcher entries, so the games show up in the Omarchy
+  app launcher (Steam only writes them on the machine that installed the
+  game). An entry the laptop made itself is never replaced, and the ones
+  it added go when the desktop uninstalls the game.
 
 Each file it replaces is kept as `*.before-omarchy-nas`. To push at once
 instead of waiting, run on the desktop:

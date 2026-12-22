@@ -226,12 +226,21 @@ vdf.binary_dump({"shortcuts": {"0": {"appid": 7, "AppName": "Laptop only", "Exe"
                 open(f"{lap}/userdata/{u}/config/shortcuts.vdf", "wb"))
 PY
 echo '{"desktop_shortcuts": [8]}' >"$st/applied-seed"
+# App-launcher entries: the desktop's for games 10 and 20 plus one unshared
+# game; the laptop already has its own entry for game 10.
+da="$st/desk-apps"; la="$st/lap-apps"
+mkdir -p "$da/applications" "$da/icons/hicolor/32x32/apps" "$la/applications"
+printf '[Desktop Entry]\nName=Game Ten\nExec=steam steam://rungameid/10\n' >"$da/applications/Game Ten.desktop"
+printf '[Desktop Entry]\nName=New Game\nExec=steam steam://rungameid/20\nIcon=steam_icon_20\n' >"$da/applications/New Game.desktop"
+printf '[Desktop Entry]\nName=Other\nExec=steam steam://rungameid/200\n' >"$da/applications/Other.desktop"
+echo icon >"$da/icons/hicolor/32x32/apps/steam_icon_20.png"
+echo mine >"$la/applications/Game Ten.desktop"
 sync_env() { env OMARCHY_NAS_CONF=/dev/null OMARCHY_NAS_STEAM_LIBRARY="$lib" OMARCHY_NAS_STEAM_PROCESS="x^" \
   OMARCHY_NAS_GAME_PATTERN="x^" OMARCHY_NAS_STEAM_STATE="$st/state" "$@"; }
-sync_env STEAM_ROOT="$desk" "$nas/omarchy-nas-steam" export | grep -q "exported" || fail "steam export"
-sync_env STEAM_ROOT="$desk" "$nas/omarchy-nas-steam" export | grep -q "unchanged" || fail "unchanged export rewrote the stamp"
+sync_env STEAM_ROOT="$desk" OMARCHY_NAS_APPS_DIR="$da" "$nas/omarchy-nas-steam" export | grep -q "exported" || fail "steam export"
+sync_env STEAM_ROOT="$desk" OMARCHY_NAS_APPS_DIR="$da" "$nas/omarchy-nas-steam" export | grep -q "unchanged" || fail "unchanged export rewrote the stamp"
 mkdir -p "$st/state"; cp "$st/applied-seed" "$st/state/applied.json"
-out=$(sync_env STEAM_ROOT="$lap" "$nas/omarchy-nas-steam" pull) || fail "steam pull: $out"
+out=$(sync_env STEAM_ROOT="$lap" OMARCHY_NAS_APPS_DIR="$la" "$nas/omarchy-nas-steam" pull) || fail "steam pull: $out"
 [[ $out == *"1 new"* ]] || fail "new game not reported: $out"
 [[ -f $lap/compatibilitytools.d/GE-Proton/proton && -f $lap/userdata/$U/config/grid/1_p.png ]] || fail "Proton build or artwork not copied"
 python3 - "$lap" "$lib" "$U" <<'PY' || fail "laptop Steam files wrong"
@@ -247,8 +256,21 @@ assert apps["30"]["LaunchOptions"] == "-x"
 names = sorted(s["AppName"] for s in vdf.binary_load(open(f"{lap}/userdata/{u}/config/shortcuts.vdf", "rb"))["shortcuts"].values())
 assert names == ["Laptop only", "Mod"], names
 PY
+[[ -f "$la/applications/New Game.desktop" && -f $la/icons/hicolor/32x32/apps/steam_icon_20.png ]] || fail "launcher entry or icon not added"
+[[ $(cat "$la/applications/Game Ten.desktop") == mine ]] || fail "laptop's own launcher entry replaced"
+[[ -e $la/applications/Other.desktop ]] && fail "launcher entry for an unshared game added"
 sync_env STEAM_ROOT="$lap" "$nas/omarchy-nas-steam" pull | grep -q "up to date" || fail "second pull applied again"
 sync_env STEAM_ROOT="$lap" OMARCHY_NAS_GAME_PATTERN=. "$nas/omarchy-nas-steam" pull --force | grep -q "game is running" || fail "pull did not wait for a running game"
 sync_env STEAM_ROOT="$lap" OMARCHY_NAS_STEAM_PROCESS=bash "$nas/omarchy-nas-steam" apply 2>/dev/null && fail "apply ran with Steam open"
+# The desktop uninstalls game 20: its launcher entry leaves the laptop too.
+rm "$da/applications/New Game.desktop"
+python3 - "$desk/steamapps/libraryfolders.vdf" <<'PY'
+import sys, vdf
+lf = vdf.load(open(sys.argv[1])); del lf["libraryfolders"]["1"]["apps"]["20"]; vdf.dump(lf, open(sys.argv[1], "w"))
+PY
+sync_env STEAM_ROOT="$desk" OMARCHY_NAS_APPS_DIR="$da" "$nas/omarchy-nas-steam" export | grep -q "exported" || fail "export after uninstall"
+sync_env STEAM_ROOT="$lap" OMARCHY_NAS_APPS_DIR="$la" "$nas/omarchy-nas-steam" pull >/dev/null || fail "pull after uninstall"
+[[ -e "$la/applications/New Game.desktop" ]] && fail "launcher entry of an uninstalled game kept"
+[[ $(cat "$la/applications/Game Ten.desktop") == mine ]] || fail "laptop's own launcher entry removed"
 
 echo "nas tests passed"

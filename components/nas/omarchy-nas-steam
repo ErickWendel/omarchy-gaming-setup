@@ -26,6 +26,7 @@ steam=${STEAM_ROOT:-$HOME/.local/share/Steam}
 library=${OMARCHY_NAS_STEAM_LIBRARY:-$root/SteamLibrary}
 bundle=${OMARCHY_NAS_STEAM_BUNDLE:-$library/.omarchy-nas/steam}
 state=${OMARCHY_NAS_STEAM_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-nas/steam-applied}
+apps_dir=${OMARCHY_NAS_APPS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}}
 vendor=${OMARCHY_NAS_GPU_VENDOR:-${NAS_GPU_VENDOR:-NVIDIA}}
 server=${NAS_SERVER:-}
 steam_running() { pgrep -x "${OMARCHY_NAS_STEAM_PROCESS:-steam}" >/dev/null; }
@@ -50,6 +51,49 @@ build_lines() {
     dir=${dir%/}
     printf '%s\t%s\n' "${dir##*/}" "$(find "$dir" -maxdepth 1 -printf '%f %s %T@\n' | sort | sha256sum | cut -c1-16)"
   done
+}
+
+# Steam writes a launcher entry (applications/<Name>.desktop running
+# steam://rungameid/<id>) and steam_icon_<id>.png icons only on the machine
+# that installed the game, so the desktop's are carried over for the laptop.
+stage_launchers() {
+  local out=$1 id f rel
+  mkdir -p -- "$out/applications" "$out/icons"
+  while read -r id; do
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    for f in "$apps_dir"/applications/*.desktop; do
+      [[ -f $f ]] && grep -qE "^Exec=.*steam://rungameid/$id([^0-9]|$)" "$f" && cp -p -- "$f" "$out/applications/"
+    done
+    while IFS= read -r -d '' f; do
+      rel=${f#"$apps_dir/icons/"}
+      mkdir -p -- "$out/icons/${rel%/*}" && cp -p -- "$f" "$out/icons/$rel"
+    done < <(find "$apps_dir/icons" -name "steam_icon_$id.png" -print0 2>/dev/null)
+  done < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["library_apps"]))' "$2")
+}
+
+# Adds the desktop's launcher entries the laptop lacks, never replaces one the
+# laptop made itself, and removes the ones it added once the desktop drops them.
+apply_launchers() {
+  local dir=$bundle/launchers f name ours=$state/launchers.txt
+  [[ -d $dir/applications ]] || return 0
+  mkdir -p -- "$apps_dir/applications"
+  touch -- "$ours"
+  : >"$ours.new"
+  for f in "$dir"/applications/*.desktop; do
+    [[ -f $f ]] || continue
+    name=${f##*/}
+    if [[ -e $apps_dir/applications/$name ]] && ! grep -qxF -- "$name" "$ours"; then continue; fi
+    cp -p -- "$f" "$apps_dir/applications/$name"
+    printf '%s\n' "$name" >>"$ours.new"
+  done
+  [[ -d $dir/icons ]] && rsync -a "$dir/icons/" "$apps_dir/icons/"
+  while IFS= read -r name; do
+    [[ $name == *.desktop && $name != */* ]] || continue
+    grep -qxF -- "$name" "$ours.new" || rm -f -- "$apps_dir/applications/$name"
+  done <"$ours"
+  mv -f -- "$ours.new" "$ours"
+  command -v update-desktop-database >/dev/null && update-desktop-database -q "$apps_dir/applications" 2>/dev/null || true
+  say "app launcher: $(wc -l <"$ours") entries from the desktop"
 }
 
 export_setup() {
@@ -79,8 +123,12 @@ PY
   cp -- "$steam/userdata/$user/config/shortcuts.vdf" "$tmp/shortcuts.vdf" 2>/dev/null || : >"$tmp/shortcuts.vdf"
   rsync -a --delete-after "$steam/compatibilitytools.d/" "$bundle/compatibilitytools.d/"
   rsync -a --delete-after "$steam/userdata/$user/config/grid/" "$bundle/grid/" 2>/dev/null || true
+  stage_launchers "$tmp/launchers" "$tmp/steam.json"
+  mkdir -p -- "$bundle/launchers"
+  rsync -a --delete-after "$tmp/launchers/" "$bundle/launchers/"
   build_lines "$steam/compatibilitytools.d" >"$tmp/builds.txt"
   (cd "$bundle/grid" && find . -type f -printf '%p %s %T@\n' | sort) >"$tmp/grid.txt"
+  (cd "$bundle/launchers" && find . -type f -printf '%p %s %T@\n' | sort) >>"$tmp/grid.txt"
   cat "$tmp/steam.json" "$tmp/shortcuts.vdf" "$tmp/builds.txt" "$tmp/grid.txt" | sha256sum | cut -c1-32 >"$tmp/stamp"
   if cmp -s "$tmp/stamp" "$bundle/stamp"; then
     say "Steam setup unchanged"
@@ -219,6 +267,7 @@ json.dump({"desktop_shortcuts": sorted(known - {None}), "new_games": new_games},
 print(f"library: {len(d['library_apps'])} games ({len(new_games)} new, {len(gone_games)} removed); "
       f"launch options: {len(set(d['launch']) | shared)}; shortcuts: {len(ours)} from the desktop, {len(kept)} kept")
 PY
+  apply_launchers
   cp -- "$bundle/builds.txt" "$state/builds.txt"
   printf '%s\n' "$stamp" >"$state/stamp"
 }
