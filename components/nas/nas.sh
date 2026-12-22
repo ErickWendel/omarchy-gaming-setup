@@ -35,6 +35,7 @@ bar_cmd=${OMARCHY_NAS_BAR:-omarchy}
 cache_image=$rootfs/var/cache/omarchy-nas-fscache.img
 cache_dir=/var/cache/fscache
 cachefilesd_conf=$rootfs/etc/cachefilesd.conf
+user_unit_dir=${OMARCHY_NAS_USER_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
 
 role=$(machine_role)
 nas_server=$(machine_get nas.server)
@@ -48,6 +49,7 @@ tools_dir=${OMARCHY_NAS_TOOLS_DIR:-$HOME/.local/share/omarchy-nas/steam-tools}
 steam_common=$nas_root/SteamLibrary/steamapps/common
 local_prefixes=$(machine_get nas.local_prefixes true)
 stream_key_config=$(machine_get nas.netdata_stream_key)
+gpu_vendor=$(machine_get gpu.vendor NVIDIA)
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR nas: %s\n' "$*" >&2; exit 1; }
@@ -230,6 +232,7 @@ install_server() {
     say "NAS_ROOT=$nas_root"
     say "NAS_SHARES=\"${nas_shares[*]}\""
     say "NAS_STREAM_KEY=$key"
+    say "NAS_GPU_VENDOR=$gpu_vendor"
   } | put "$conf_file" 644
 
   put "$nfs_conf" 644 <"$component_dir/nfs.conf"
@@ -264,6 +267,7 @@ install_server() {
   enable_now netdata.service
   as_root "$systemctl_cmd" restart netdata.service || true
   install_bar_plugin
+  install_steam_sync export
   say "Server ready. The laptop's config/machine.json needs nas.netdata_stream_key = $key"
 }
 
@@ -293,6 +297,7 @@ check_server() {
   fi
   netdata_cloud_check
   check_bar_plugin
+  check_steam_sync export
   if [[ -r $status_file ]]; then
     ok "sleep guard: $(python3 -c 'import json, sys
 s = json.load(open(sys.argv[1]))
@@ -403,6 +408,60 @@ install_statfs_cache() {
   if cmp -s -- "$tmp" "$statfs_lib"; then rm -f -- "$tmp"; else install -m 755 -- "$tmp" "$statfs_lib" && rm -f -- "$tmp" && say "Built $statfs_lib"; fi
 }
 
+# The desktop exports its Steam setup into the share; the laptop pulls it when
+# it changes, so games installed on the desktop appear there on their own.
+# User units: both need the user's Steam folder, and the pull restarts Steam
+# in the user's session.
+install_steam_sync() {
+  local mode=$1 name what every
+  put "$bin_dir/omarchy-nas-steam" 755 <"$component_dir/omarchy-nas-steam"
+  if [[ $mode == export ]]; then
+    name=omarchy-nas-steam-export what="Export the desktop's Steam setup for the laptop" every=5min
+  else
+    name=omarchy-nas-steam-pull what="Add the desktop's games and Steam setup" every=5min
+  fi
+  mkdir -p -- "$user_unit_dir" || die "cannot create $user_unit_dir"
+  write_user_unit "$name.service" <<UNIT
+[Unit]
+Description=$what
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/local/bin/omarchy-nas-steam $mode
+UNIT
+  write_user_unit "$name.timer" <<UNIT
+[Unit]
+Description=$what every $every
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=$every
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+UNIT
+  "$systemctl_cmd" --user daemon-reload || true
+  "$systemctl_cmd" --user enable --now "$name.timer" || die "cannot enable $name.timer"
+}
+
+write_user_unit() {
+  local dest=$user_unit_dir/$1 tmp
+  tmp=$(mktemp) || die "mktemp failed"
+  cat >"$tmp"
+  if same "$tmp" "$dest"; then rm -f -- "$tmp"; return 0; fi
+  install -m644 -- "$tmp" "$dest" && rm -f -- "$tmp" && say "Wrote $dest"
+}
+
+check_steam_sync() {
+  local name=omarchy-nas-steam-$1
+  [[ -x $bin_dir/omarchy-nas-steam ]] && cmp -s "$component_dir/omarchy-nas-steam" "$bin_dir/omarchy-nas-steam" \
+    && "$systemctl_cmd" --user is-active --quiet "$name.timer" \
+    && ok "Steam setup ${1}ed every 5 min ($name.timer)" || fail "$name.timer or omarchy-nas-steam missing or outdated (run install)"
+}
+
 mount_unit_name() { systemd-escape --path ${2:+--suffix="${2#.}"} "$1"; }
 
 install_client() {
@@ -417,6 +476,7 @@ install_client() {
     say "NAS_ROOT=$nas_root"
     say "NAS_SHARES=\"${nas_shares[*]}\""
     say "NAS_USER=$(id -un)"
+    say "NAS_GPU_VENDOR=$gpu_vendor"
   } | put "$conf_file" 644
 
   # A fixed-size ext4 image holds the cache: cachefilesd only culls by free
@@ -527,6 +587,7 @@ EOF
   as_root "$systemctl_cmd" restart netdata.service || true
   install_statfs_cache
   install_bar_plugin
+  install_steam_sync pull
   add_files_bookmark
   say "Client ready: the games mount on first use under $nas_root"
 }
@@ -558,6 +619,7 @@ check_client() {
   fi
   [[ -f $statfs_lib ]] && ok "free-space cache built ($statfs_lib)" || fail "free-space cache missing (run install)"
   check_bar_plugin
+  check_steam_sync pull
   [[ $(readlink -- "$home_link") == "$nas_root" ]] && grep -q "^file://$home_link " "$bookmarks_file" 2>/dev/null \
     && ok "Files shows $home_link (Home and sidebar)" || fail "$home_link link or Files bookmark missing"
   grep -q "destination = ${nas_server}:19999" "$netdata_dir/stream.conf" 2>/dev/null \
@@ -588,12 +650,15 @@ case "$role:$action" in
     say "Install nfs-utils and netdata; export ${nas_shares[*]} under $nas_root to $nas_client (NFSv4 only)"
     say "Open TCP 2049 and 19999 to $nas_lan in ufw; block sleep while the laptop has a share mounted"
     say "Netdata: local only (no Cloud), accepts the laptop's stream"
+    say "Export the Steam setup (games, Proton choices, launch options, shortcuts) into the share every 5 min"
     ;;
   server:uninstall)
     as_root "$systemctl_cmd" disable --now omarchy-nas-allow.timer omarchy-nas-sleep-guard.service 2>/dev/null
     as_root rm -f -- "$exports_file" "$nfs_conf" "$bin_dir/omarchy-nas-allow" "$bin_dir/omarchy-nas-sleep-guard" \
       "$unit_dir/omarchy-nas-allow.service" "$unit_dir/omarchy-nas-allow.timer" "$unit_dir/omarchy-nas-sleep-guard.service"
     as_root exportfs -ra 2>/dev/null
+    "$systemctl_cmd" --user disable --now omarchy-nas-steam-export.timer 2>/dev/null
+    rm -f -- "$user_unit_dir/omarchy-nas-steam-export.service" "$user_unit_dir/omarchy-nas-steam-export.timer"
     say "Stopped sharing. nfs-server, Netdata and the ufw rules stay; remove them by hand if wanted"
     ;;
   client:install) install_client ;;
@@ -602,9 +667,12 @@ case "$role:$action" in
     say "Install nfs-utils, netdata and cachefilesd (AUR); create a ${cache_gb}G cache image"
     say "Mount ${nas_shares[*]} from $nas_server on demand at $nas_root (NFSv4.2, hard, fsc)"
     say "Netdata streams to $nas_server"
+    say "Pull the desktop's Steam setup when it changes (new games, shortcuts, launch options), every 5 min"
     ;;
   client:uninstall)
     as_root "$systemctl_cmd" disable --now omarchy-nas-prefixes-sync.timer omarchy-nas-prefixes.service 2>/dev/null
+    "$systemctl_cmd" --user disable --now omarchy-nas-steam-pull.timer 2>/dev/null
+    rm -f -- "$user_unit_dir/omarchy-nas-steam-pull.service" "$user_unit_dir/omarchy-nas-steam-pull.timer"
     as_root rm -f -- "$bin_dir/omarchy-nas-prefixes" "$unit_dir/omarchy-nas-prefixes.service" \
       "$unit_dir/omarchy-nas-prefixes-sync.service" "$unit_dir/omarchy-nas-prefixes-sync.timer"
     for share in "${nas_shares[@]}"; do

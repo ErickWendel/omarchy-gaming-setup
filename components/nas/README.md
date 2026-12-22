@@ -66,7 +66,7 @@ share was answering metadata questions, not sending data:
   `~/.local/lib/omarchy-nas/libstatfs-cache.so`) is preloaded into games
   played from the share and keeps each filesystem's answer for 2 s
   (`OMARCHY_NAS_STATFS_TTL_MS`). 300 queries took 861 ms over the network and
-  2 ms with the cache. `steam-sync` adds it to the laptop's launch options for
+  2 ms with the cache. `omarchy-nas-steam` adds it to the laptop's launch options for
   every game in the shared library and for non-Steam shortcuts that run from
   the share.
 
@@ -138,19 +138,38 @@ Laptop: copy `config/machine.laptop.example.json` to `config/machine.json`,
 set `nas.netdata_stream_key`, then run `./setup.sh`. Its `skip` list leaves out
 desktop-only hardware (G29, handbrake, OpenRGB, Delta, keyboard wake).
 
-Steam on the laptop (same account) gets the desktop's setup from the desktop:
+Steam on the laptop (same account) follows the desktop's on its own. Every
+5 minutes the desktop's `omarchy-nas-steam-export.timer` (a user unit)
+writes its Steam setup into the share, at
+`/wdblack_4TB/SteamLibrary/.omarchy-nas/steam`: the shared library's game
+list, the per-game Proton choices, launch options, non-Steam shortcuts and
+their artwork, and `compatibilitytools.d`. An export that finds nothing new
+takes about 0.3 s and changes nothing.
+
+On the laptop, `omarchy-nas-steam-pull.timer` checks a minute after login and
+then every 5 minutes. When the desktop is reachable and the export changed,
+it closes Steam, applies the setup and starts Steam again, then notifies
+"New games from the desktop" with their names. While a game runs it waits
+for the next check. What it applies:
+
+- `/wdblack_4TB/SteamLibrary` as a library folder, with the desktop's game
+  list, so a game installed on the desktop shows as installed on the laptop.
+- The Proton builds whose files changed, and the per-game Proton choices.
+- The launch options, with `DXVK/VKD3D_FILTER_DEVICE_NAME="RTX 5070"` turned
+  into `"NVIDIA"` (`gpu.vendor`) so the laptop never picks its Radeon 610M,
+  and the free-space cache preload on every game from the share.
+- The desktop's shortcuts and artwork. Shortcuts made on the laptop stay; one
+  the desktop deleted goes.
+
+Each file it replaces is kept as `*.before-omarchy-nas`. To push at once
+instead of waiting, run on the desktop:
 
 ```bash
 components/nas/steam-sync erickwendel@erickwendel-msi-vectora16.local
 ```
 
-It exits the laptop's Steam, then adds `/wdblack_4TB/SteamLibrary` as a
-library folder and copies the non-Steam shortcuts and artwork,
-`compatibilitytools.d`, the per-game Proton choices and the launch options.
-`DXVK/VKD3D_FILTER_DEVICE_NAME="RTX 5070"` becomes `"NVIDIA"` (`gpu.vendor`),
-so the laptop never picks its Radeon 610M iGPU. Each replaced file is kept
-as `*.before-steam-sync-<time>`. Run `./setup.sh` on the laptop afterwards
-so the wrappers those shortcuts call (`~/.local/bin/*`) exist there.
+Run `./setup.sh` on the laptop too, so the wrappers those shortcuts call
+(`~/.local/bin/*`) exist there.
 
 Games the laptop already had on its own SSD (Cyberpunk 2077, Mortal Kombat 1)
 are also in the shared library; Steam uses one copy and the other is left

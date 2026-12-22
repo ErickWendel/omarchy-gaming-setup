@@ -41,6 +41,7 @@ export machine_json="$root/machine.json"
 export OMARCHY_NAS_ROOTFS="$root/fs" OMARCHY_NAS_SUDO= OMARCHY_NAS_SYSTEMCTL="$bin/systemctl"
 export OMARCHY_NAS_PKG_ADD="$bin/pkg" OMARCHY_NAS_SKIP_LIVE=1
 export OMARCHY_NAS_PLUGIN_DIR="$root/plugin" OMARCHY_NAS_BAR=false
+export OMARCHY_NAS_USER_UNIT_DIR="$root/user-units"
 out=$("$nas/nas.sh" install) || fail "server install failed: $out"
 conf="$root/fs/etc/omarchy-nas.conf"
 grep -qx 'NAS_CLIENT=lap.local' "$conf" || fail "client not in server settings"
@@ -57,6 +58,8 @@ nd="$root/fs/etc/netdata"
 grep -qx '    allow dashboard from = localhost 192.168.0.\*' "$nd/netdata.conf" || fail "dashboard not limited to LAN"
 grep -qx "\[$key\]" "$nd/stream.conf" || fail "stream key section missing"
 grep -qx '    enabled = no' "$root/fs/var/lib/netdata/cloud.d/cloud.conf" || fail "Netdata Cloud not disabled"
+grep -qx 'ExecStart=/usr/local/bin/omarchy-nas-steam export' "$root/user-units/omarchy-nas-steam-export.service" || fail "Steam export unit not written"
+grep -q 'systemctl --user enable --now omarchy-nas-steam-export.timer' "$log" || fail "Steam export timer not enabled"
 
 # Rerun changes nothing and keeps the key.
 : >"$log"
@@ -192,5 +195,60 @@ warm() { OMARCHY_NAS_CONF=/dev/null OMARCHY_NAS_LIBRARY="$wl" OMARCHY_NAS_CACHE_
 warm 42 --max-gb 1 | grep -q "Warmed 2 files" || fail "warm by app id"
 warm "some game" --max-gb 1 | grep -q "Warmed 2 files" || fail "warm by name"
 warm "no such game" --max-gb 1 2>/dev/null && fail "warm accepted an unknown game"
+
+# ---- Steam setup: the desktop exports into the share, the laptop applies it
+st="$root/steamsync"; lib="$st/share/SteamLibrary"
+desk="$st/desk"; lap="$st/lap"; U=111
+mkdir -p "$lib/steamapps" "$desk/steamapps" "$desk/config" "$desk/userdata/$U/config/grid" "$desk/compatibilitytools.d/GE-Proton/files" \
+  "$lap/steamapps" "$lap/config" "$lap/userdata/$U/config"
+echo proton >"$desk/compatibilitytools.d/GE-Proton/proton"; echo art >"$desk/userdata/$U/config/grid/1_p.png"
+printf '"AppState"\n{\n\t"name"\t\t"New Game"\n}\n' >"$lib/steamapps/appmanifest_20.acf"
+python3 - "$desk" "$lap" "$lib" "$U" <<'PY'
+import sys, vdf
+desk, lap, lib, u = sys.argv[1:]
+vdf.dump({"libraryfolders": {"0": {"path": "/home/x/.local/share/Steam", "apps": {}},
+                             "1": {"path": lib, "contentid": "9", "apps": {"10": "1", "20": "2"}}}},
+         open(f"{desk}/steamapps/libraryfolders.vdf", "w"))
+vdf.dump({"InstallConfigStore": {"Software": {"Valve": {"Steam": {"CompatToolMapping": {"10": {"name": "GE-Proton", "config": "", "priority": "250"}}}}}}},
+         open(f"{desk}/config/config.vdf", "w"))
+vdf.dump({"UserLocalConfigStore": {"Software": {"Valve": {"Steam": {"apps": {"10": {"LaunchOptions": 'DXVK_FILTER_DEVICE_NAME="RTX 5070" %command%'}}}}}}},
+         open(f"{desk}/userdata/{u}/config/localconfig.vdf", "w"))
+vdf.binary_dump({"shortcuts": {"0": {"appid": 5, "AppName": "Mod", "Exe": f'"{lib}/../Games/m.exe"', "LaunchOptions": ""}}},
+                open(f"{desk}/userdata/{u}/config/shortcuts.vdf", "wb"))
+# The laptop: its own library, one shortcut of its own, one the desktop dropped.
+vdf.dump({"libraryfolders": {"0": {"path": "/home/x/.local/share/Steam", "apps": {}},
+                             "1": {"path": lib, "apps": {"10": "1"}}}}, open(f"{lap}/steamapps/libraryfolders.vdf", "w"))
+vdf.dump({"InstallConfigStore": {"Software": {"Valve": {"Steam": {}}}}}, open(f"{lap}/config/config.vdf", "w"))
+vdf.dump({"UserLocalConfigStore": {"Software": {"Valve": {"Steam": {"apps": {"30": {"LaunchOptions": "-x"}}}}}}},
+         open(f"{lap}/userdata/{u}/config/localconfig.vdf", "w"))
+vdf.binary_dump({"shortcuts": {"0": {"appid": 7, "AppName": "Laptop only", "Exe": "/bin/true"},
+                               "1": {"appid": 8, "AppName": "Dropped", "Exe": "/bin/true"}}},
+                open(f"{lap}/userdata/{u}/config/shortcuts.vdf", "wb"))
+PY
+echo '{"desktop_shortcuts": [8]}' >"$st/applied-seed"
+sync_env() { env OMARCHY_NAS_CONF=/dev/null OMARCHY_NAS_STEAM_LIBRARY="$lib" OMARCHY_NAS_STEAM_PROCESS="x^" \
+  OMARCHY_NAS_GAME_PATTERN="x^" OMARCHY_NAS_STEAM_STATE="$st/state" "$@"; }
+sync_env STEAM_ROOT="$desk" "$nas/omarchy-nas-steam" export | grep -q "exported" || fail "steam export"
+sync_env STEAM_ROOT="$desk" "$nas/omarchy-nas-steam" export | grep -q "unchanged" || fail "unchanged export rewrote the stamp"
+mkdir -p "$st/state"; cp "$st/applied-seed" "$st/state/applied.json"
+out=$(sync_env STEAM_ROOT="$lap" "$nas/omarchy-nas-steam" pull) || fail "steam pull: $out"
+[[ $out == *"1 new"* ]] || fail "new game not reported: $out"
+[[ -f $lap/compatibilitytools.d/GE-Proton/proton && -f $lap/userdata/$U/config/grid/1_p.png ]] || fail "Proton build or artwork not copied"
+python3 - "$lap" "$lib" "$U" <<'PY' || fail "laptop Steam files wrong"
+import sys, vdf
+lap, lib, u = sys.argv[1:]
+lf = vdf.load(open(f"{lap}/steamapps/libraryfolders.vdf"))["libraryfolders"]
+assert next(v for v in lf.values() if v["path"] == lib)["apps"] == {"10": "1", "20": "2"}, lf
+assert vdf.load(open(f"{lap}/config/config.vdf"))["InstallConfigStore"]["Software"]["Valve"]["Steam"]["CompatToolMapping"]["10"]["name"] == "GE-Proton"
+apps = vdf.load(open(f"{lap}/userdata/{u}/config/localconfig.vdf"))["UserLocalConfigStore"]["Software"]["Valve"]["Steam"]["apps"]
+assert apps["10"]["LaunchOptions"] == 'LD_PRELOAD="$LD_PRELOAD:$HOME/.local/lib/omarchy-nas/libstatfs-cache.so" DXVK_FILTER_DEVICE_NAME="NVIDIA" %command%', apps["10"]
+assert apps["20"]["LaunchOptions"].endswith("libstatfs-cache.so\" %command%"), apps["20"]
+assert apps["30"]["LaunchOptions"] == "-x"
+names = sorted(s["AppName"] for s in vdf.binary_load(open(f"{lap}/userdata/{u}/config/shortcuts.vdf", "rb"))["shortcuts"].values())
+assert names == ["Laptop only", "Mod"], names
+PY
+sync_env STEAM_ROOT="$lap" "$nas/omarchy-nas-steam" pull | grep -q "up to date" || fail "second pull applied again"
+sync_env STEAM_ROOT="$lap" OMARCHY_NAS_GAME_PATTERN=. "$nas/omarchy-nas-steam" pull --force | grep -q "game is running" || fail "pull did not wait for a running game"
+sync_env STEAM_ROOT="$lap" OMARCHY_NAS_STEAM_PROCESS=bash "$nas/omarchy-nas-steam" apply 2>/dev/null && fail "apply ran with Steam open"
 
 echo "nas tests passed"
