@@ -12,6 +12,7 @@ me=$(id -un)
 export OMARCHY_YARG_PLATFORM=linux
 export OMARCHY_YARG_BACKEND=x11
 export OMARCHY_YARG_VLC="$test_root/no-vlc"
+export OMARCHY_YARG_PREWARM="$test_root/no-prewarm"   # the laptop's omarchy-nas-prewarm, faked below
 export OMARCHY_YARG_DIR="$test_root/YARC"
 songs="$OMARCHY_YARG_DIR/Songs"
 shared="$OMARCHY_YARG_DIR/omarchy-shared-settings"
@@ -85,6 +86,20 @@ OMARCHY_YARG_BACKEND=auto WAYLAND_DISPLAY= OMARCHY_YARG_OWNER=$me OMARCHY_YARG_C
 [[ $(cat "$test_root/ran") == "$loc -x" ]] || fail "Wayland forced without a Wayland session"
 OMARCHY_YARG_BACKEND=wayland OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher" -force-x11
 [[ $(cat "$test_root/ran") == "$loc -force-x11" ]] || fail "-force-x11 not respected"
+
+# Song folders are prewarmed (laptop: omarchy-nas-prewarm), Windows paths
+# included, missing folders skipped.
+cat >"$test_root/prewarm" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"$test_root/prewarmed"
+EOF
+chmod +x "$test_root/prewarm"
+mkdir -p "$test_root/more songs"
+python3 -I -c 'import json,sys; json.dump({"SongFolders": [sys.argv[2], "Z:"+sys.argv[3].replace("/","\\"), "/missing"]}, open(sys.argv[1],"w"))' \
+  "$owner_cfg/settings.json" "$songs" "$test_root/more songs"
+OMARCHY_YARG_PREWARM="$test_root/prewarm" OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher"
+for _ in $(seq 50); do [[ -s $test_root/prewarmed ]] && break; sleep 0.1; done
+[[ $(cat "$test_root/prewarmed" 2>/dev/null) == "$songs"$'\n'"$test_root/more songs" ]] || fail "song folders not prewarmed: $(cat "$test_root/prewarmed" 2>/dev/null)"
 
 # No install: clear error.
 YARG_BIN="$test_root/missing" "$launcher" 2>"$test_root/err" && fail "ran without YARG"

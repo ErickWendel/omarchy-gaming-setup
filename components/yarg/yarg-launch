@@ -247,6 +247,32 @@ take_shared_settings
 ensure_song_folder
 publish_settings
 
+# On the laptop the songs are on the desktop's games share, and YARG checks
+# its song cache one file at a time: a round trip each over Wi-Fi (~7 ms). A
+# rescan of the ~510k files and folders took 8 minutes once the kernel had
+# dropped their metadata. omarchy-nas-prewarm (components/nas, installed on
+# the laptop only) loads it 64 requests at a time beside YARG's start, about
+# 60 s cold and seconds when cached, and YARG's checks then answer locally:
+# that rescan finished 22 s after a prewarm began (2026-12-22). It runs from
+# here, not from the prewarm service, because the kernel keeps permission
+# answers per login: started by this launcher, YARG can use them.
+prewarm_songs() {
+  local prewarm=${OMARCHY_YARG_PREWARM:-omarchy-nas-prewarm} folders=()
+  command -v "$prewarm" >/dev/null 2>&1 && [[ -f $config_dir/settings.json ]] || return 0
+  mapfile -t folders < <(python3 -I - "$config_dir/settings.json" 2>/dev/null <<'EOF'
+import json, os, sys
+for f in json.load(open(sys.argv[1])).get("SongFolders", []):
+    if f[:2].upper() == "Z:":  # the Windows build's view of the same folders
+        f = f[2:].replace("\\", "/")
+    if f.startswith("/") and os.path.isdir(f):
+        print(f)
+EOF
+  )
+  ((${#folders[@]})) || return 0
+  "$prewarm" "${folders[@]}" >/dev/null 2>&1 &
+}
+prewarm_songs
+
 # Song videos. YARG plays them through libVLC 4 when its libVLCUnityPlugin.so
 # finds libvlc.so.12, else through Unity's VideoPlayer, which on Linux decodes
 # VP8 WebM only (components/yarg/webm-videos.py makes bg.webm copies). A

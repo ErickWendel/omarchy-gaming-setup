@@ -38,6 +38,8 @@ cachefilesd_conf=$rootfs/etc/cachefilesd.conf
 lease_dir=/run/omarchy-nas/lease
 lease_unit='run-omarchy\x2dnas-lease.mount'
 wifi_conf=$rootfs/etc/modprobe.d/omarchy-nas-wifi.conf
+sysctl_conf=$rootfs/etc/sysctl.d/90-omarchy-nas.conf
+vfs_cache_pressure=10
 mt7921_dir=$rootfs/sys/module/mt7921_common
 user_unit_dir=${OMARCHY_NAS_USER_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
 
@@ -620,6 +622,16 @@ EOF
     [[ $(cat "$mt7921_dir/parameters/disable_clc" 2>/dev/null) == Y ]] \
       || say "Wi-Fi links at 160 MHz after a reboot"
   fi
+  # Keep file metadata over file data when memory fills. A song scan that
+  # read 22 GB from the share evicted 190k of YARG's 510k cached entries, and
+  # each one costs a round trip to fetch again, while dropped data comes back
+  # from FS-Cache on the SSD. The default (100) weighs both the same.
+  put "$sysctl_conf" 644 <<EOF
+# Managed by omarchy-gaming-setup components/nas: keep the games share's
+# metadata (one Wi-Fi round trip each to refetch) over page cache (FS-Cache).
+vm.vfs_cache_pressure = $vfs_cache_pressure
+EOF
+  [[ -n $rootfs ]] || as_root sysctl -q --load "$sysctl_conf" || say "could not apply $sysctl_conf"
   install_local_tools
   [[ $local_prefixes == true ]] && install_local_prefixes
   put "$bin_dir/omarchy-nas-prewarm" 755 <"$component_dir/omarchy-nas-prewarm"
@@ -695,6 +707,9 @@ check_client() {
     [[ $(cat "$mt7921_dir/parameters/disable_clc" 2>/dev/null) == Y ]] \
       && ok "Wi-Fi card free to link at 160 MHz" || fail "Wi-Fi card on its firmware country table (run install, then reboot)"
   fi
+  [[ $(cat "${rootfs:-}/proc/sys/vm/vfs_cache_pressure" 2>/dev/null) == "$vfs_cache_pressure" ]] \
+    && ok "file metadata kept over file data (vfs_cache_pressure $vfs_cache_pressure)" \
+    || fail "vm.vfs_cache_pressure is not $vfs_cache_pressure (run install)"
   [[ -f $statfs_lib ]] && ok "free-space cache built ($statfs_lib)" || fail "free-space cache missing (run install)"
   check_bar_plugin
   check_steam_sync pull
@@ -745,6 +760,7 @@ case "$role:$action" in
     say "Install nfs-utils, netdata and cachefilesd (AUR); create a ${cache_gb}G cache image"
     say "Mount ${nas_shares[*]} from $nas_server on demand at $nas_root (NFSv3, hard, fsc, attributes cached 1 h; a v4.1 lease mount for the sleep guard)"
     say "Prewarm each game's file metadata as it starts (omarchy-nas-prewarm)"
+    say "Keep file metadata over file data in memory (vm.vfs_cache_pressure=$vfs_cache_pressure)"
     [[ -d $mt7921_dir ]] && say "Let the MediaTek Wi-Fi card link at 160 MHz (mt7921_common disable_clc=1, next boot)"
     say "Netdata streams to $nas_server"
     say "Pull the desktop's Steam setup when it changes (new games, shortcuts, launch options), every 5 min"
@@ -767,7 +783,7 @@ case "$role:$action" in
       as_root rm -f -- "$unit_dir/$name.automount" "$unit_dir/$name.mount"
     done
     as_root "$systemctl_cmd" stop "$lease_unit" 2>/dev/null
-    as_root rm -f -- "$unit_dir/$lease_unit" "$wifi_conf"
+    as_root rm -f -- "$unit_dir/$lease_unit" "$wifi_conf" "$sysctl_conf"
     as_root "$systemctl_cmd" daemon-reload
     say "Shares unmounted and removed. The cache image stays at ${cache_image#"$rootfs"}"
     ;;

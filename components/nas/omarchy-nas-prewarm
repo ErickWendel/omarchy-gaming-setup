@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Laptop side: load a game folder's metadata from the share, no file data.
 
-    omarchy-nas-prewarm <folder> [--refresh] [--workers N]
-                                 prewarm one folder now; --refresh first asks
+    omarchy-nas-prewarm <folder>... [--refresh] [--workers N]
+                                 prewarm folders now; --refresh first asks
                                  the desktop for fresh attributes
     omarchy-nas-prewarm --watch  user service: prewarm each game from the
                                  share as it starts
@@ -222,10 +222,11 @@ def main() -> int:
     if "--refresh" in args:
         args.remove("--refresh")
         refresh = True
-    if len(args) != 1 or not os.path.isdir(args[0]):
-        print("usage: omarchy-nas-prewarm <folder> [--refresh] [--workers N] | --watch", file=sys.stderr)
+    if not args or not all(os.path.isdir(a) for a in args):
+        print("usage: omarchy-nas-prewarm <folder>... [--refresh] [--workers N] | --watch", file=sys.stderr)
         return 2
-    print(f"omarchy-nas-prewarm: {prewarm(args[0], workers, refresh)}", flush=True)
+    for folder in args:
+        print(f"omarchy-nas-prewarm: {prewarm(folder, workers, refresh)}", flush=True)
     return 0
 
 
