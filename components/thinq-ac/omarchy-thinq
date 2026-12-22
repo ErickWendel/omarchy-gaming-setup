@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Control an LG air conditioner through LG's ThinQ Connect API.
+
+The erickwendel.thinq-ac bar widget runs this helper. It uses only the Python
+standard library and talks to LG's official cloud API
+(https://api-<region>.lgthinq.com) with a personal access token (PAT) made at
+https://connect-pat.lgthinq.com. The AC is reached through LG's cloud, not over
+the local network.
+
+  omarchy-thinq setup               ask for the token and country, pick the AC
+  omarchy-thinq devices             list the air conditioners on the account
+  omarchy-thinq status              print the AC state as one JSON line
+  omarchy-thinq power on|off|toggle
+  omarchy-thinq mode COOL|HEAT|AUTO|AIR_DRY|FAN|...
+  omarchy-thinq fan LOW|MID|HIGH|AUTO|...
+  omarchy-thinq eco on|off|toggle     energy saving (powerSave)
+  omarchy-thinq swing on|off|toggle   up/down vane swing
+  omarchy-thinq temp <degrees>
+
+The token, country and device are kept in ~/.config/omarchy-thinq/config.json
+(mode 600). The device profile (which modes, fan speeds and temperatures the
+AC accepts) is cached for a day, so a status call is one request.
+"""
+from __future__ import annotations
+
+import base64
+import getpass
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+# LG's public API key for ThinQ Connect, the same constant LG's own SDK
+# (thinqconnect, Apache-2.0) sends with every request.
+API_KEY = "v6GFvkweNo7DK7yD3ylIZ9w52aKBU0eJ7wLXkSR3"
+TIMEOUT = 15
+MAX_RESPONSE = 1 << 20
+PROFILE_TTL = 24 * 3600
+
+# Country to API region, from thinqconnect's country.py.
+REGIONS = {
+    "kic": "AU BD CN HK ID IN JP KH KR LA LK MM MY NP NZ PH SG TH TW VN",
+    "aic": "AG AR AW BB BO BR BS BZ CA CL CO CR CU DM DO EC GD GT GY HN HT JM KN LC MX NI PA PE PR PY SR SV TT US UY VC VE",
+    "eic": "AE AF AL AM AO AT AZ BA BE BF BG BH BJ BY CD CF CG CH CI CM CV CY CZ DE DJ DK DZ EE EG ES ET FI FR GA GB GE GH GM GN GQ GR HR HU IE IL IQ IR IS IT JO KE KG KW KZ LB LR LT LU LV LY MA MD ME MK ML MR MT MU MW NE NG NL NO OM PK PL PS PT QA RO RS RU RW SA SD SE SI SK SL SN SO ST SY TD TG TN TR TZ UA UG UZ XK YE ZA ZM",
+}
+COUNTRY_REGION = {c: r for r, cs in REGIONS.items() for c in cs.split()}
+
+AC_TYPE = "DEVICE_AIR_CONDITIONER"
+ENUM_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{10,512}$")
+DEVICE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+# Which target temperature the AC uses in each mode, as LG's Home Assistant
+# integration picks it; targetTemperature is the fallback.
+MODE_TARGET = {"COOL": "coolTargetTemperature", "HEAT": "heatTargetTemperature", "AUTO": "autoTargetTemperature"}
+# On/off features: command -> (resource, property).
+SWITCHES = {"eco": ("powerSave", "powerSaveEnabled"), "swing": ("windDirection", "rotateUpDown")}
+TARGET_KEYS = ["targetTemperature", "coolTargetTemperature", "heatTargetTemperature", "autoTargetTemperature"]
+
+
+class ThinQError(Exception):
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.message = message
+
+
+def config_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "omarchy-thinq"
+
+
+def cache_dir() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "omarchy-thinq"
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def write_private(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def load_config() -> dict | None:
+    try:
+        cfg = json.loads(config_path().read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    if not (TOKEN_RE.match(str(cfg.get("token", ""))) and str(cfg.get("country", "")) in COUNTRY_REGION
+            and DEVICE_RE.match(str(cfg.get("deviceId", ""))) and DEVICE_RE.match(str(cfg.get("clientId", "")))):
+        return None
+    return cfg
+
+
+def message_id() -> str:
+    return base64.urlsafe_b64encode(uuid.uuid4().bytes)[:-2].decode()
+
+
+def request(cfg: dict, method: str, endpoint: str, body: dict | None = None) -> object:
+    """One ThinQ Connect call; returns the "response" member or raises ThinQError."""
+    region = COUNTRY_REGION[cfg["country"]]
+    url = f"https://api-{region}.lgthinq.com/{endpoint}"
+    headers = {
+        "Authorization": f"Bearer {cfg['token']}",
+        "x-country": cfg["country"],
+        "x-message-id": message_id(),
+        "x-client-id": cfg["clientId"],
+        "x-api-key": API_KEY,
+        "x-service-phase": "OP",
+        "Content-Type": "application/json",
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["x-conditional-control"] = "true"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            raw = resp.read(MAX_RESPONSE + 1)
+    except urllib.error.HTTPError as err:
+        raw = err.read(MAX_RESPONSE + 1)
+        try:
+            payload = json.loads(raw)
+            error = payload.get("error") or {}
+            raise ThinQError(str(error.get("code", err.code)), str(error.get("message", ""))[:200]) from None
+        except (ValueError, AttributeError):
+            raise ThinQError(str(err.code), "HTTP error") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        raise ThinQError("network", str(getattr(err, "reason", err))[:200]) from None
+    if len(raw) > MAX_RESPONSE:
+        raise ThinQError("too-large", "response over 1 MiB")
+    try:
+        payload = json.loads(raw) if raw else {}
+    except ValueError:
+        raise ThinQError("bad-response", "response is not JSON") from None
+    return payload.get("response") if isinstance(payload, dict) else None
+
+
+def clean_text(value: object, limit: int = 40) -> str:
+    # Printable only, and no markup characters: names end up in shell tooltips.
+    text = "".join(ch for ch in str(value or "") if ch.isprintable() and ch not in "<>&\"'")
+    return text.strip()[:limit]
+
+
+def enums(values: object) -> list[str]:
+    if not isinstance(values, list):
+        return []
+    return [v for v in values if isinstance(v, str) and ENUM_RE.match(v)][:16]
+
+
+def writable(prop: object) -> bool:
+    return isinstance(prop, dict) and "w" in (prop.get("mode") or [])
+
+
+def enum_values(prop: object) -> list[str]:
+    if not writable(prop):
+        return []
+    value = prop.get("value") or {}
+    return enums(value.get("w") if isinstance(value, dict) else None)
+
+
+def number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not -100 <= value <= 200:
+        return None
+    return float(value)
+
+
+def temp_range(prop: object) -> dict | None:
+    if not writable(prop):
+        return None
+    value = prop.get("value") or {}
+    rng = value.get("w", value) if isinstance(value, dict) else {}
+    if not isinstance(rng, dict):
+        return None
+    lo, hi, step = number(rng.get("min")), number(rng.get("max")), number(rng.get("step"))
+    if lo is None or hi is None or lo > hi:
+        return None
+    return {"min": lo, "max": hi, "step": step if step and step > 0 else 1.0}
+
+
+def switch_writable(props: dict, what: str) -> bool:
+    resource, key = SWITCHES[what]
+    prop = (props.get(resource) or {}).get(key) if isinstance(props.get(resource), dict) else None
+    return writable(prop) and prop.get("type") == "boolean"
+
+
+def switch_state(props: dict, state: dict, what: str) -> bool | None:
+    """True/False for a switch this AC accepts, None when it has no such switch."""
+    if not switch_writable(props, what):
+        return None
+    resource, key = SWITCHES[what]
+    value = (state.get(resource) or {}).get(key) if isinstance(state.get(resource), dict) else None
+    return value if isinstance(value, bool) else False
+
+
+def fan_key(props: dict) -> str:
+    air = props.get("airFlow") or {}
+    return "windStrengthDetail" if isinstance(air, dict) and "windStrengthDetail" in air else "windStrength"
+
+
+def temperature_profile(props: dict, unit: str) -> tuple[str, dict]:
+    """The temperature resource name and its profile entry for one unit."""
+    units = props.get("temperatureInUnits")
+    if isinstance(units, list):
+        for entry in units:
+            if isinstance(entry, dict) and entry.get("unit") == unit:
+                return "temperatureInUnits", entry
+    old = props.get("temperature")
+    if isinstance(old, dict):
+        return "temperature", old
+    return "temperatureInUnits", {}
+
+
+def pick_unit(props: dict, cfg: dict) -> str:
+    want = cfg.get("unit") if cfg.get("unit") in ("C", "F") else "C"
+    units = props.get("temperatureInUnits")
+    if isinstance(units, list):
+        have = [e.get("unit") for e in units if isinstance(e, dict)]
+        if want not in have and have and have[0] in ("C", "F"):
+            return have[0]
+    return want
+
+
+def target_key(entry: dict, mode: str) -> str | None:
+    preferred = MODE_TARGET.get(mode)
+    if preferred and writable(entry.get(preferred)):
+        return preferred
+    for key in TARGET_KEYS:
+        if writable(entry.get(key)):
+            return key
+    return None
+
+
+def get_profile(cfg: dict, refresh: bool = False) -> dict:
+    path = cache_dir() / f"profile-{cfg['deviceId']}.json"
+    if not refresh:
+        try:
+            if time.time() - path.stat().st_mtime < PROFILE_TTL:
+                cached = json.loads(path.read_text())
+                if isinstance(cached, dict):
+                    return cached
+        except (OSError, ValueError):
+            pass
+    profile = request(cfg, "GET", f"devices/{cfg['deviceId']}/profile")
+    if not isinstance(profile, dict):
+        raise ThinQError("bad-response", "profile is not an object")
+    write_private(path, profile)
+    return profile
+
+
+def state_temperature(state: dict, unit: str) -> dict:
+    units = state.get("temperatureInUnits")
+    if isinstance(units, list):
+        for entry in units:
+            if isinstance(entry, dict) and entry.get("unit") == unit:
+                return entry
+    old = state.get("temperature")
+    return old if isinstance(old, dict) else {}
+
+
+def summarize(cfg: dict, profile: dict, state: dict) -> dict:
+    props = profile.get("property") if isinstance(profile.get("property"), dict) else {}
+    unit = pick_unit(props, cfg)
+    mode = str((state.get("airConJobMode") or {}).get("currentJobMode") or "")
+    power = (state.get("operation") or {}).get("airConOperationMode")
+    fkey = fan_key(props)
+    fan = str((state.get("airFlow") or {}).get(fkey) or (state.get("airFlow") or {}).get("windStrength") or "")
+    temps = state_temperature(state, unit)
+    _, tprofile = temperature_profile(props, unit)
+    tkey = target_key(tprofile, mode)
+    target = number(temps.get(tkey)) if tkey else None
+    if target is None:
+        target = number(temps.get("targetTemperature"))
+    rng = temp_range(tprofile.get(tkey)) if tkey else None
+    return {
+        "ok": True,
+        "configured": True,
+        "name": clean_text(cfg.get("name")) or "AC",
+        "power": power == "POWER_ON",
+        "mode": mode if ENUM_RE.match(mode) else "",
+        "modes": enum_values((props.get("airConJobMode") or {}).get("currentJobMode")),
+        "fan": fan if ENUM_RE.match(fan) else "",
+        "fans": enum_values((props.get("airFlow") or {}).get(fkey)),
+        "current": number(temps.get("currentTemperature")),
+        "target": target,
+        "min": rng["min"] if rng else None,
+        "max": rng["max"] if rng else None,
+        "step": rng["step"] if rng else 1.0,
+        "unit": unit,
+        "eco": switch_state(props, state, "eco"),
+        "swing": switch_state(props, state, "swing"),
+        "updated": int(time.time()),
+    }
+
+
+def status(cfg: dict) -> dict:
+    profile = get_profile(cfg)
+    state = request(cfg, "GET", f"devices/{cfg['deviceId']}/state")
+    if not isinstance(state, dict):
+        raise ThinQError("bad-response", "state is not an object")
+    return summarize(cfg, profile, state)
+
+
+def control_payload(cfg: dict, profile: dict, state: dict, what: str, value: str) -> dict:
+    """Build a control body, checked against what the profile says the AC accepts."""
+    props = profile.get("property") if isinstance(profile.get("property"), dict) else {}
+    if what == "power":
+        current = (state.get("operation") or {}).get("airConOperationMode")
+        if value == "toggle":
+            value = "off" if current == "POWER_ON" else "on"
+        if value not in ("on", "off"):
+            raise ThinQError("usage", "power takes on, off or toggle")
+        return {"operation": {"airConOperationMode": "POWER_ON" if value == "on" else "POWER_OFF"}}
+    if what in SWITCHES:
+        if not switch_writable(props, what):
+            raise ThinQError("usage", f"this AC has no {what} switch")
+        current = switch_state(props, state, what)
+        if value == "toggle":
+            value = "off" if current else "on"
+        if value not in ("on", "off"):
+            raise ThinQError("usage", f"{what} takes on, off or toggle")
+        resource, key = SWITCHES[what]
+        return {resource: {key: value == "on"}}
+    if what == "mode":
+        allowed = enum_values((props.get("airConJobMode") or {}).get("currentJobMode"))
+        if value not in allowed:
+            raise ThinQError("usage", f"mode must be one of {', '.join(allowed) or 'none'}")
+        return {"airConJobMode": {"currentJobMode": value}}
+    if what == "fan":
+        key = fan_key(props)
+        allowed = enum_values((props.get("airFlow") or {}).get(key))
+        if value not in allowed:
+            raise ThinQError("usage", f"fan must be one of {', '.join(allowed) or 'none'}")
+        return {"airFlow": {key: value}}
+    if what == "temp":
+        try:
+            degrees = float(value)
+        except ValueError:
+            raise ThinQError("usage", "temp takes a number") from None
+        unit = pick_unit(props, cfg)
+        resource, tprofile = temperature_profile(props, unit)
+        mode = str((state.get("airConJobMode") or {}).get("currentJobMode") or "")
+        key = target_key(tprofile, mode)
+        if not key:
+            raise ThinQError("usage", "this AC does not take a target temperature in this mode")
+        rng = temp_range(tprofile.get(key))
+        if rng:
+            degrees = min(max(degrees, rng["min"]), rng["max"])
+            steps = round((degrees - rng["min"]) / rng["step"])
+            degrees = rng["min"] + steps * rng["step"]
+        degrees = int(degrees) if float(degrees).is_integer() else round(degrees, 1)
+        return {resource: {key: degrees, "unit": unit}}
+    raise ThinQError("usage", f"unknown command {what}")
+
+
+def control(cfg: dict, what: str, value: str) -> dict:
+    profile = get_profile(cfg)
+    state = request(cfg, "GET", f"devices/{cfg['deviceId']}/state")
+    if not isinstance(state, dict):
+        raise ThinQError("bad-response", "state is not an object")
+    payload = control_payload(cfg, profile, state, what, value)
+    request(cfg, "POST", f"devices/{cfg['deviceId']}/control", payload)
+    return {"ok": True, "sent": payload}
+
+
+def list_acs(cfg: dict) -> list[dict]:
+    devices = request(cfg, "GET", "devices")
+    found = []
+    for dev in devices if isinstance(devices, list) else []:
+        if not isinstance(dev, dict):
+            continue
+        info = dev.get("deviceInfo") or {}
+        device_id = str(dev.get("deviceId", ""))
+        if info.get("deviceType") == AC_TYPE and DEVICE_RE.match(device_id):
+            found.append({"deviceId": device_id, "name": clean_text(info.get("alias")) or "AC",
+                          "model": clean_text(info.get("modelName"))})
+    return found
+
+
+def default_country() -> str:
+    lang = os.environ.get("LC_ALL") or os.environ.get("LANG") or ""
+    match = re.match(r"^[a-z]{2,3}_([A-Z]{2})", lang)
+    return match.group(1) if match and match.group(1) in COUNTRY_REGION else "US"
+
+
+def setup() -> int:
+    print("LG ThinQ setup. Make a personal access token at https://connect-pat.lgthinq.com")
+    print("(sign in with your LG account, ADD NEW TOKEN, tick every permission).")
+    old = load_config() or {}
+    token = getpass.getpass("Token (input hidden): ").strip()
+    if not token and old.get("token"):
+        token = old["token"]
+    if not TOKEN_RE.match(token):
+        print("That does not look like a token.", file=sys.stderr)
+        return 1
+    guess = old.get("country") or default_country()
+    country = (input(f"Country code [{guess}]: ").strip().upper() or guess)
+    if country not in COUNTRY_REGION:
+        print(f"Unknown country code {country}.", file=sys.stderr)
+        return 1
+    cfg = {"token": token, "country": country, "clientId": old.get("clientId") or f"omarchy-thinq-{uuid.uuid4()}"}
+    try:
+        acs = list_acs(cfg)
+    except ThinQError as err:
+        print(f"ThinQ refused the request: {err}", file=sys.stderr)
+        return 1
+    if not acs:
+        print("No air conditioner on this LG account. Add it in the LG ThinQ app first.", file=sys.stderr)
+        return 1
+    for i, ac in enumerate(acs, 1):
+        print(f"  {i}. {ac['name']} ({ac['model']})")
+    choice = 1
+    if len(acs) > 1:
+        answer = input(f"Which one [1-{len(acs)}]? ").strip() or "1"
+        if not answer.isdigit() or not 1 <= int(answer) <= len(acs):
+            print("No such number.", file=sys.stderr)
+            return 1
+        choice = int(answer)
+    ac = acs[choice - 1]
+    cfg.update(deviceId=ac["deviceId"], name=ac["name"])
+    write_private(config_path(), cfg)
+    print(f"Saved {config_path()} for {ac['name']}.")
+    try:
+        print(json.dumps(status(cfg)))
+    except ThinQError as err:
+        print(f"Saved, but reading the AC failed: {err}", file=sys.stderr)
+    return 0
+
+
+def emit(obj: dict) -> None:
+    print(json.dumps(obj, separators=(",", ":")))
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "setup":
+        return setup()
+    cfg = load_config()
+    if cfg is None:
+        emit({"ok": False, "configured": False, "error": "not-configured",
+              "message": "run omarchy-thinq setup"})
+        return 2
+    try:
+        if cmd == "status":
+            emit(status(cfg))
+        elif cmd == "devices":
+            for ac in list_acs(cfg):
+                print(f"{ac['deviceId']}  {ac['name']}  {ac['model']}")
+        elif cmd == "refresh-profile":
+            get_profile(cfg, refresh=True)
+            emit(status(cfg))
+        elif cmd in ("power", "mode", "fan", "temp", *SWITCHES) and len(argv) == 3:
+            emit(control(cfg, cmd, argv[2]))
+        else:
+            raise ThinQError("usage", "see omarchy-thinq --help")
+    except ThinQError as err:
+        emit({"ok": False, "configured": True, "error": err.code, "message": err.message})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
