@@ -351,15 +351,33 @@ UNIT
 # Each shared game's Proton prefix runs from the laptop's SSD and syncs back
 # in the background; see omarchy-nas-prefixes for why and how.
 install_local_prefixes() {
-  local share_unit
+  local share_unit view_unit
   share_unit=$(mount_unit_name "$nas_root/SteamLibrary" .mount)
+  view_unit=$(mount_unit_name /run/omarchy-nas/compatdata .mount)
   put "$bin_dir/omarchy-nas-prefixes" 755 <"$component_dir/omarchy-nas-prefixes"
   put "$bin_dir/omarchy-nas-warm" 755 <"$component_dir/omarchy-nas-warm"
+  # The sync's view of the desktop's prefixes: its own mount, not a bind of
+  # SteamLibrary, so attributes last 3 s instead of the games' hour and a
+  # save made on the desktop is seen on the next pass.
+  put "$unit_dir/$view_unit" 644 <<UNIT
+[Unit]
+Description=The desktop's Proton prefixes, as the prefix sync sees them
+BindsTo=$share_unit
+After=$share_unit
+
+[Mount]
+What=$nas_server:$nas_root/SteamLibrary/steamapps/compatdata
+Where=/run/omarchy-nas/compatdata
+Type=nfs
+Options=nfsvers=3,proto=tcp,port=2049,mountport=20048,mountproto=tcp,hard,timeo=50,retrans=3,noatime,actimeo=3,nosharecache,local_lock=all,_netdev
+TimeoutSec=20
+UNIT
   put "$unit_dir/omarchy-nas-prefixes.service" 644 <<UNIT
 [Unit]
 Description=Run the shared games' Proton prefixes from the laptop
 BindsTo=$share_unit
-After=$share_unit
+After=$share_unit $view_unit
+Wants=$view_unit
 
 [Service]
 Type=oneshot
@@ -713,6 +731,8 @@ case "$role:$action" in
     as_root rm -f -- "$bin_dir/omarchy-nas-prewarm" "$bin_dir/omarchy-nas-bench" "$unit_dir/omarchy-nas-prewarm.service"
     "$systemctl_cmd" --user disable --now omarchy-nas-steam-pull.timer 2>/dev/null
     rm -f -- "$user_unit_dir/omarchy-nas-steam-pull.service" "$user_unit_dir/omarchy-nas-steam-pull.timer"
+    as_root "$systemctl_cmd" stop "$(mount_unit_name /run/omarchy-nas/compatdata .mount)" 2>/dev/null
+    as_root rm -f -- "$unit_dir/$(mount_unit_name /run/omarchy-nas/compatdata .mount)"
     as_root rm -f -- "$bin_dir/omarchy-nas-prefixes" "$unit_dir/omarchy-nas-prefixes.service" \
       "$unit_dir/omarchy-nas-prefixes-sync.service" "$unit_dir/omarchy-nas-prefixes-sync.timer"
     for share in "${nas_shares[@]}"; do

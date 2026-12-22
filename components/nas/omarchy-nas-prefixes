@@ -31,8 +31,10 @@ source "$conf" # NAS_ROOT, NAS_USER
 user=${NAS_USER:?NAS_USER missing from $conf}
 home=$(getent passwd "$user" | cut -d: -f6)
 library=${OMARCHY_NAS_LIBRARY:-$NAS_ROOT/SteamLibrary/steamapps}
-# The share as it is underneath the local binds: a plain (non-recursive) bind
-# of compatdata shows the desktop's directories, not the overlays.
+# The share as it is underneath the local binds, showing the desktop's
+# directories, not the overlays: its own mount with a 3 s attribute cache
+# (nas.sh), so a save made on the desktop is seen on the next pass; without
+# that mount, a plain (non-recursive) bind of compatdata.
 shared=${OMARCHY_NAS_SHARED_VIEW:-/run/omarchy-nas/compatdata}
 local_dir=${OMARCHY_NAS_PREFIX_DIR:-$home/.local/share/omarchy-nas/compatdata}
 shader_dir=${OMARCHY_NAS_SHADER_DIR:-$home/.local/share/omarchy-nas/shadercache}
