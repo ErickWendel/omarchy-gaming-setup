@@ -41,7 +41,6 @@ CONF = os.environ.get("OMARCHY_NAS_CONF", "/etc/omarchy-nas.conf")
 STATE = os.environ.get("OMARCHY_NAS_PREWARM_STATE", "/var/lib/omarchy-nas/prewarm.json")
 LEASE_DIR = os.environ.get("OMARCHY_NAS_LEASE_DIR", "/run/omarchy-nas/lease")
 PROC = os.environ.get("OMARCHY_NAS_PROC", "/proc")
-REPEAT_AFTER = 600  # seconds: a relaunch within this reuses the last prewarm
 
 
 def prewarm(root: str, workers: int = 64) -> str:
@@ -159,12 +158,12 @@ def tick(root: str, state: dict, seen: set, run, drop=drop_attributes, now=time.
         if build and game.get("build") and build != game["build"]:
             # Steam updated it on the desktop: forget the hour-long attributes.
             drop()
-            game["at"] = 0
             log.append(f"{appid} changed (build {game['build']} -> {build}); dropped cached attributes")
         if build:
             game["build"] = build
-        if now() - game.get("at", 0) < REPEAT_AFTER:
-            continue
+        # Every launch, even right after the last one: whatever is still
+        # cached answers locally, so a repeat costs about a second, and after
+        # a boot or a cache drop nothing is skipped.
         log.append(run(folder))
         game["at"] = now()
     seen &= current

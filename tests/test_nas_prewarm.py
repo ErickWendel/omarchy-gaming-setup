@@ -65,16 +65,13 @@ class PrewarmTests(unittest.TestCase):
         self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1001)
         self.assertEqual(runs, [f"{self.root}/Games/G"])
 
-    def test_relaunch_soon_after_reuses_the_prewarm(self):
+    def test_every_launch_is_prewarmed(self):
         runs, state, seen = [], {}, set()
         run = lambda folder: runs.append(folder) or "ok"
         self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", f"{self.root}/Games/G/g.exe")
         self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1000)
-        os.rename(self.dir / "proc/10", self.dir / "proc/20")  # game quit, started again
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1100)
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1100 + self.m.REPEAT_AFTER)
-        os.rename(self.dir / "proc/20", self.dir / "proc/30")
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 2000 + self.m.REPEAT_AFTER)
+        os.rename(self.dir / "proc/10", self.dir / "proc/20")  # game quit, started again at once
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1001)
         self.assertEqual(len(runs), 2)
 
     def test_new_build_drops_cached_attributes_first(self):
