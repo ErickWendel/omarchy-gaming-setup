@@ -244,9 +244,17 @@ start_steam() {
     || setsid -f steam -silent >/dev/null 2>&1
 }
 
+# The share is IPv4-only (the firewall allows the IPv4 LAN), and .local names
+# resolve to IPv6 first, where a connect hangs until the timeout.
+server_reachable() {
+  local addr
+  addr=$(getent ahostsv4 "${server%.}" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  [[ -n $addr ]] && timeout 3 bash -c "exec 3<>/dev/tcp/$addr/2049" 2>/dev/null
+}
+
 pull() {
   local force=${1:-} was_running=0 i new
-  if [[ -n $server ]] && ! timeout 3 bash -c "exec 3<>/dev/tcp/${server%.}/2049" 2>/dev/null; then
+  if [[ -n $server ]] && ! server_reachable; then
     say "$server is not reachable; nothing to pull"
     return 0
   fi
