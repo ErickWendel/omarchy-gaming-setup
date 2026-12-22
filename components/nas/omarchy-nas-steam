@@ -6,6 +6,7 @@
 #   omarchy-nas-steam export   desktop: write the setup into the share
 #   omarchy-nas-steam pull     laptop: apply it when it changed (timer)
 #   omarchy-nas-steam apply    laptop: apply it now (Steam must be closed)
+#   omarchy-nas-steam launchers  write app-launcher entries for non-Steam games
 #
 # The export ($NAS_ROOT/SteamLibrary/.omarchy-nas/steam) holds: the shared
 # library's game list, the per-game Proton choice, launch options, non-Steam
@@ -62,11 +63,11 @@ stage_launchers() {
   while read -r id; do
     [[ $id =~ ^[0-9]+$ ]] || continue
     for f in "$apps_dir"/applications/*.desktop; do
-      [[ -f $f ]] && grep -qE "^Exec=.*steam://rungameid/$id([^0-9]|$)" "$f" && cp -p -- "$f" "$out/applications/"
+      [[ -f $f ]] && grep -qE "^Exec=.*steam://rungameid/$id([^0-9]|$)" "$f" && cp --preserve=timestamps -- "$f" "$out/applications/"
     done
     while IFS= read -r -d '' f; do
       rel=${f#"$apps_dir/icons/"}
-      mkdir -p -- "$out/icons/${rel%/*}" && cp -p -- "$f" "$out/icons/$rel"
+      mkdir -p -- "$out/icons/${rel%/*}" && cp --preserve=timestamps -- "$f" "$out/icons/$rel"
     done < <(find "$apps_dir/icons" -name "steam_icon_$id.png" -print0 2>/dev/null)
   done < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["library_apps"]))' "$2")
 }
@@ -83,10 +84,10 @@ apply_launchers() {
     [[ -f $f ]] || continue
     name=${f##*/}
     if [[ -e $apps_dir/applications/$name ]] && ! grep -qxF -- "$name" "$ours"; then continue; fi
-    cp -p -- "$f" "$apps_dir/applications/$name"
+    cp --preserve=timestamps -- "$f" "$apps_dir/applications/$name"
     printf '%s\n' "$name" >>"$ours.new"
   done
-  [[ -d $dir/icons ]] && rsync -a "$dir/icons/" "$apps_dir/icons/"
+  [[ -d $dir/icons ]] && rsync -rt "$dir/icons/" "$apps_dir/icons/"
   while IFS= read -r name; do
     [[ $name == *.desktop && $name != */* ]] || continue
     grep -qxF -- "$name" "$ours.new" || rm -f -- "$apps_dir/applications/$name"
@@ -94,6 +95,74 @@ apply_launchers() {
   mv -f -- "$ours.new" "$ours"
   command -v update-desktop-database >/dev/null && update-desktop-database -q "$apps_dir/applications" 2>/dev/null || true
   say "app launcher: $(wc -l <"$ours") entries from the desktop"
+}
+
+# A launcher entry per non-Steam shortcut (steam-shortcut-<appid>.desktop,
+# run through Steam so its Proton, launch options and Steam Input apply),
+# with the shortcut's artwork as the icon. Entries for shortcuts that are gone
+# are removed; a shortcut that already has an entry of its own (same name) or
+# is a bare .exe gets none.
+shortcut_launchers() {
+  local user
+  user=${1:-$(steam_user)}
+  [[ -f $steam/userdata/$user/config/shortcuts.vdf ]] || return 0
+  mkdir -p -- "$apps_dir/applications"
+  python3 - "$steam/userdata/$user/config" "$apps_dir/applications" <<'PY'
+import glob, os, sys, vdf
+config, apps = sys.argv[1:]
+grid = os.path.join(config, "grid")
+try:
+    shortcuts = vdf.binary_load(open(os.path.join(config, "shortcuts.vdf"), "rb"))["shortcuts"].values()
+except (OSError, KeyError, SyntaxError, ValueError):
+    shortcuts = []
+def field(s, name):
+    return s.get(name) or s.get(name.lower()) or ""
+others = set()
+for f in glob.glob(os.path.join(apps, "*.desktop")):
+    if os.path.basename(f).startswith("steam-shortcut-"):
+        continue
+    try:
+        others |= {l[5:].strip() for l in open(f, errors="replace") if l.startswith("Name=")}
+    except OSError:
+        pass
+def icon(appid, s):
+    own = field(s, "icon")
+    found = [own] if own.endswith(".png") else []
+    found += sorted(glob.glob(os.path.join(grid, f"{appid}_icon.png")))
+    found += [own] if own else []
+    found += sorted(glob.glob(os.path.join(grid, f"{appid}_icon.*")) + glob.glob(os.path.join(grid, f"{appid}p.*")))
+    return next((f for f in found if os.path.isfile(f)), "")
+def clean(text):
+    return " ".join(str(text).split())
+wanted = {}
+for s in shortcuts:
+    name = clean(field(s, "AppName"))
+    if not name or name.lower().endswith(".exe") or name in others or s.get("IsHidden"):
+        continue
+    appid = int(s.get("appid", 0)) & 0xFFFFFFFF
+    if not appid:
+        continue
+    game = (appid << 32) | 0x02000000
+    lines = ["[Desktop Entry]", "Type=Application", f"Name={name}", "Comment=Play this game on Steam",
+             f"Exec=steam steam://rungameid/{game}", "Terminal=false", "Categories=Game;"]
+    if icon(appid, s):
+        lines.append(f"Icon={icon(appid, s)}")
+    wanted[f"steam-shortcut-{appid}.desktop"] = "\n".join(lines) + "\n"
+for name, text in wanted.items():
+    target = os.path.join(apps, name)
+    try:
+        if open(target).read() == text:
+            continue
+    except OSError:
+        pass
+    with open(target + ".new", "w") as f:
+        f.write(text)
+    os.replace(target + ".new", target)
+for f in glob.glob(os.path.join(apps, "steam-shortcut-*.desktop")):
+    if os.path.basename(f) not in wanted:
+        os.remove(f)
+print(f"app launcher: {len(wanted)} non-Steam games")
+PY
 }
 
 export_setup() {
@@ -111,11 +180,21 @@ src = next((v for v in lf.values() if v.get("path") == library), {})
 cfg = vdf.load(open(os.path.join(steam, "config", "config.vdf")))["InstallConfigStore"]["Software"]["Valve"]["Steam"]
 lc = vdf.load(open(os.path.join(steam, "userdata", user, "config", "localconfig.vdf")))
 apps = lc["UserLocalConfigStore"]["Software"]["Valve"]["Steam"].get("apps", {})
+# The installed games are the manifests on the share; the "apps" list in
+# libraryfolders.vdf is a cache Steam often leaves stale.
+installed = {}
+for name in os.listdir(os.path.join(library, "steamapps")):
+    if name.startswith("appmanifest_") and name.endswith(".acf"):
+        try:
+            st = vdf.load(open(os.path.join(library, "steamapps", name), errors="replace"))["AppState"]
+            installed[str(st["appid"])] = str(st.get("SizeOnDisk", "0"))
+        except (OSError, KeyError, SyntaxError, ValueError):
+            pass
 json.dump({
     "user": user,
     "library": library,
     "contentid": src.get("contentid", "0"),
-    "library_apps": dict(src.get("apps", {})),
+    "library_apps": installed or dict(src.get("apps", {})),
     "compat": {k: dict(v) for k, v in cfg.get("CompatToolMapping", {}).items()},
     "launch": {k: v["LaunchOptions"] for k, v in apps.items() if isinstance(v, dict) and v.get("LaunchOptions")},
 }, sys.stdout, indent=1, sort_keys=True)
@@ -123,6 +202,7 @@ PY
   cp -- "$steam/userdata/$user/config/shortcuts.vdf" "$tmp/shortcuts.vdf" 2>/dev/null || : >"$tmp/shortcuts.vdf"
   rsync -a --delete-after "$steam/compatibilitytools.d/" "$bundle/compatibilitytools.d/"
   rsync -a --delete-after "$steam/userdata/$user/config/grid/" "$bundle/grid/" 2>/dev/null || true
+  shortcut_launchers "$user"
   stage_launchers "$tmp/launchers" "$tmp/steam.json"
   mkdir -p -- "$bundle/launchers"
   rsync -a --delete-after "$tmp/launchers/" "$bundle/launchers/"
@@ -268,6 +348,7 @@ print(f"library: {len(d['library_apps'])} games ({len(new_games)} new, {len(gone
       f"launch options: {len(set(d['launch']) | shared)}; shortcuts: {len(ours)} from the desktop, {len(kept)} kept")
 PY
   apply_launchers
+  shortcut_launchers "$user"
   cp -- "$bundle/builds.txt" "$state/builds.txt"
   printf '%s\n' "$stamp" >"$state/stamp"
 }
@@ -323,9 +404,12 @@ pull() {
     for ((i = 0; i < 60; i++)); do steam_running || break; sleep 1; done
     steam_running && { say "Steam did not close; trying next round"; return 0; }
   fi
-  apply_setup
-  new=$(game_names 2>/dev/null || true)
+  local rc=0
+  # Its own process: set -e does not hold inside a function run under ||.
+  bash "${BASH_SOURCE[0]}" apply || rc=$?
   ((was_running)) && start_steam
+  ((rc == 0)) || return "$rc"
+  new=$(game_names 2>/dev/null || true)
   if [[ -n $new ]] && command -v notify-send >/dev/null; then
     notify-send -a "Games share" "New games from the desktop" "$new" >/dev/null 2>&1 || true
   fi
@@ -334,6 +418,7 @@ pull() {
 case ${1:-} in
   export) export_setup ;;
   apply) apply_setup ;;
+  launchers) shortcut_launchers ;;
   pull) pull "${2:-}" ;;
-  *) die "usage: omarchy-nas-steam export|pull [--force]|apply" ;;
+  *) die "usage: omarchy-nas-steam export|pull [--force]|apply|launchers" ;;
 esac

@@ -166,6 +166,12 @@ for the next check. What it applies:
   app launcher (Steam only writes them on the machine that installed the
   game). An entry the laptop made itself is never replaced, and the ones
   it added go when the desktop uninstalls the game.
+- A launcher entry for every non-Steam shortcut (`steam-shortcut-<appid>.desktop`,
+  on both machines), launched through Steam with the shortcut's artwork as
+  its icon. `omarchy-nas-steam launchers` rewrites them at once.
+
+The game list comes from the `appmanifest_*.acf` files on the share, not the
+`apps` list in `libraryfolders.vdf`, which Steam often leaves stale.
 
 Each file it replaces is kept as `*.before-omarchy-nas`. To push at once
 instead of waiting, run on the desktop:

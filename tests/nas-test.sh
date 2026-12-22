@@ -202,12 +202,13 @@ desk="$st/desk"; lap="$st/lap"; U=111
 mkdir -p "$lib/steamapps" "$desk/steamapps" "$desk/config" "$desk/userdata/$U/config/grid" "$desk/compatibilitytools.d/GE-Proton/files" \
   "$lap/steamapps" "$lap/config" "$lap/userdata/$U/config"
 echo proton >"$desk/compatibilitytools.d/GE-Proton/proton"; echo art >"$desk/userdata/$U/config/grid/1_p.png"
-printf '"AppState"\n{\n\t"name"\t\t"New Game"\n}\n' >"$lib/steamapps/appmanifest_20.acf"
+printf '"AppState"\n{\n\t"appid"\t\t"10"\n\t"name"\t\t"Old Game"\n\t"SizeOnDisk"\t\t"1"\n}\n' >"$lib/steamapps/appmanifest_10.acf"
+printf '"AppState"\n{\n\t"appid"\t\t"20"\n\t"name"\t\t"New Game"\n\t"SizeOnDisk"\t\t"2"\n}\n' >"$lib/steamapps/appmanifest_20.acf"
 python3 - "$desk" "$lap" "$lib" "$U" <<'PY'
 import sys, vdf
 desk, lap, lib, u = sys.argv[1:]
 vdf.dump({"libraryfolders": {"0": {"path": "/home/x/.local/share/Steam", "apps": {}},
-                             "1": {"path": lib, "contentid": "9", "apps": {"10": "1", "20": "2"}}}},
+                             "1": {"path": lib, "contentid": "9", "apps": {"10": "1"}}}},  # stale: 20 is installed
          open(f"{desk}/steamapps/libraryfolders.vdf", "w"))
 vdf.dump({"InstallConfigStore": {"Software": {"Valve": {"Steam": {"CompatToolMapping": {"10": {"name": "GE-Proton", "config": "", "priority": "250"}}}}}}},
          open(f"{desk}/config/config.vdf", "w"))
@@ -256,6 +257,9 @@ assert apps["30"]["LaunchOptions"] == "-x"
 names = sorted(s["AppName"] for s in vdf.binary_load(open(f"{lap}/userdata/{u}/config/shortcuts.vdf", "rb"))["shortcuts"].values())
 assert names == ["Laptop only", "Mod"], names
 PY
+grep -qx 'Exec=steam steam://rungameid/21508390912' "$la/applications/steam-shortcut-5.desktop" || fail "no launcher entry for the desktop's shortcut"
+grep -qx 'Name=Laptop only' "$la/applications/steam-shortcut-7.desktop" || fail "no launcher entry for the laptop's shortcut"
+[[ -e $la/applications/steam-shortcut-8.desktop ]] && fail "launcher entry for a dropped shortcut"
 [[ -f "$la/applications/New Game.desktop" && -f $la/icons/hicolor/32x32/apps/steam_icon_20.png ]] || fail "launcher entry or icon not added"
 [[ $(cat "$la/applications/Game Ten.desktop") == mine ]] || fail "laptop's own launcher entry replaced"
 [[ -e $la/applications/Other.desktop ]] && fail "launcher entry for an unshared game added"
@@ -263,11 +267,7 @@ sync_env STEAM_ROOT="$lap" "$nas/omarchy-nas-steam" pull | grep -q "up to date" 
 sync_env STEAM_ROOT="$lap" OMARCHY_NAS_GAME_PATTERN=. "$nas/omarchy-nas-steam" pull --force | grep -q "game is running" || fail "pull did not wait for a running game"
 sync_env STEAM_ROOT="$lap" OMARCHY_NAS_STEAM_PROCESS=bash "$nas/omarchy-nas-steam" apply 2>/dev/null && fail "apply ran with Steam open"
 # The desktop uninstalls game 20: its launcher entry leaves the laptop too.
-rm "$da/applications/New Game.desktop"
-python3 - "$desk/steamapps/libraryfolders.vdf" <<'PY'
-import sys, vdf
-lf = vdf.load(open(sys.argv[1])); del lf["libraryfolders"]["1"]["apps"]["20"]; vdf.dump(lf, open(sys.argv[1], "w"))
-PY
+rm "$da/applications/New Game.desktop" "$lib/steamapps/appmanifest_20.acf"
 sync_env STEAM_ROOT="$desk" OMARCHY_NAS_APPS_DIR="$da" "$nas/omarchy-nas-steam" export | grep -q "exported" || fail "export after uninstall"
 sync_env STEAM_ROOT="$lap" OMARCHY_NAS_APPS_DIR="$la" "$nas/omarchy-nas-steam" pull >/dev/null || fail "pull after uninstall"
 [[ -e "$la/applications/New Game.desktop" ]] && fail "launcher entry of an uninstalled game kept"
