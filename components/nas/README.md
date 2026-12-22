@@ -116,8 +116,9 @@ benchmark holds MK1's 60 FPS cap on Ultra with the 5080 at about 47% load and
 
 ## NFSv3 and the metadata prewarm
 
-Measured on 2026-12-22, both machines on Wi-Fi (about 50 MB/s at best, about
-4 ms a round trip), with `omarchy-nas-bench`.
+Measured on 2026-12-22, both machines on Wi-Fi (50-55 MB/s at best before
+the 160 MHz fix below, about 70 MB/s after; about 4 ms a round trip), with
+`omarchy-nas-bench`.
 
 **What was slow.** Data was not the problem: FS-Cache served a 342 MB file
 in 0.15 s on the second read (9.8 s the first time). The problem was round
@@ -183,6 +184,27 @@ Cyberpunk 2077 on NFSv3 (2026-12-22), time from the launch command:
 |---|---|---|
 | First ever on v3, Steam closed first | 1.5 GB | about 90 s (Steam itself took the first 55 s) |
 | After a boot (caches dropped), Steam open | 7 MB, 776 requests (3.3 s summed) | about 40 s |
+
+Forza Horizon 5 on NFSv3 (2026-12-22), time from the launch command to the
+title screen. About 20 s of it is the game's own intros and logos:
+
+| Launch | NFS requests | Title screen |
+|---|---|---|
+| NFS 4.2, before this change | 190,136 GETXATTR alone | about 9 min |
+| First ever on v3, Steam closed first | | about 80 s |
+| After a boot (caches dropped) | 46,866, nearly all the prewarm's one cold pass (22 s beside the game) | about 50 s |
+| Played before, still cached | 407 (6 ACCESS); the prewarm took 0.5 s | about 45 s |
+
+**Wi-Fi at 160 MHz.** The laptop's MediaTek card linked at 80 MHz (1.2
+Gbit/s) on the same router channel where the desktop links at 160 MHz (2.4
+Gbit/s). Its radio supports 160 MHz; the country table in its firmware
+(CLC) held it back. `install` writes `options mt7921_common disable_clc=1`,
+which applies on the next boot. After that change, an uncached 1 GB read
+from the share went from 50-55 MB/s to 69 MB/s, and iperf3 from the desktop
+measures 580 Mbit/s. That is about the ceiling while both machines are on
+Wi-Fi: every byte goes over the air twice, desktop to router and router to
+laptop. Cold data (a game's first launch, a new area) is bound by this; a
+cable on the desktop is the next step up.
 
 `omarchy-nas-bench` measures all of this:
 
