@@ -35,6 +35,8 @@ bar_cmd=${OMARCHY_NAS_BAR:-omarchy}
 cache_image=$rootfs/var/cache/omarchy-nas-fscache.img
 cache_dir=/var/cache/fscache
 cachefilesd_conf=$rootfs/etc/cachefilesd.conf
+lease_dir=/run/omarchy-nas/lease
+lease_unit='run-omarchy\x2dnas-lease.mount'
 user_unit_dir=${OMARCHY_NAS_USER_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
 
 role=$(machine_role)
@@ -245,6 +247,7 @@ install_server() {
   as_root "$systemctl_cmd" daemon-reload
 
   ufw_allow 2049 omarchy-nas-nfs
+  ufw_allow 20048 omarchy-nas-mountd
   ufw_allow 19999 omarchy-nas-netdata
 
   enable_now nfs-server.service
@@ -277,7 +280,7 @@ check_server() {
   fail() { say "FAIL nas: $*"; failures=$((failures + 1)); }
   [[ -r $conf_file ]] && grep -qx "NAS_CLIENT=$nas_client" "$conf_file" \
     && ok "server settings for $nas_client" || fail "$conf_file missing or out of date (run install)"
-  same "$component_dir/nfs.conf" "$nfs_conf" && ok "NFSv4-only server settings" || fail "$nfs_conf missing or outdated"
+  same "$component_dir/nfs.conf" "$nfs_conf" && ok "NFS server settings (v3 for games, fixed mountd port)" || fail "$nfs_conf missing or outdated"
   for unit in omarchy-nas-allow omarchy-nas-sleep-guard; do
     same "$component_dir/$unit" "$bin_dir/$unit" && ok "$unit installed" || fail "$bin_dir/$unit missing or outdated"
   done
@@ -523,28 +526,37 @@ RequiresMountsFor=$cache_dir
 EOF
 
   # On demand, at the desktop's paths, so its shortcuts and configs work here.
-  # hard: a dropped Wi-Fi link pauses the game instead of corrupting files.
-  # proto=tcp keeps it on IPv4, the only family the desktop's firewall opens.
+  # NFSv3, not v4: Wine reads two extended attributes on every file it looks
+  # at (DOSATTRIB, WINEREPARSE), and v4.2 sends each to the desktop, uncached
+  # when the file has none: 190k round trips in one session, minutes of black
+  # screen in Forza Horizon 5. v4.1 drops those but still sends an OPEN and a
+  # CLOSE for every file; v3 has neither, so once attributes and permissions
+  # are cached (omarchy-nas-prewarm) a game opens its files with no network
+  # traffic at all: 3,000 of FH5's files in 0.03 s instead of 27 s.
+  # actimeo=3600 + nocto: game files change only when Steam updates them on
+  # the desktop, and one machine plays at a time, so attributes are trusted
+  # for an hour; omarchy-nas-prewarm drops them when a game's build changes.
+  # local_lock=all: locks stay on the laptop (v3 locking would need lockd and
+  # statd through the firewall, for files only one machine uses at a time).
+  # hard: a dropped Wi-Fi link pauses the game instead of corrupting files;
+  # timeo=50 retries a lost request after 5 s instead of 15.
+  # nconnect=4: four TCP connections, so one lost Wi-Fi packet does not stall
+  # every read behind it. port/mountport: no rpcbind lookup, so the desktop's
+  # firewall only opens 2049 and 20048.
   for share in "${nas_shares[@]}"; do
     path=$nas_root/$share
     name=$(mount_unit_name "$path" "")
-    # Games stat the same files over and over while loading (MK1: ~160 a
-    # second), and each check is a round trip to the desktop. Game files
-    # rarely change and one machine plays at a time, so keep attributes for a
-    # minute or more and skip the re-check on every open (nocto).
-    # nconnect=4: four TCP connections, so one lost Wi-Fi packet does not stall
-    # every read behind it.
     put "$unit_dir/$name.mount" 644 <<EOF
 [Unit]
 Description=Desktop games disk: $share
-Wants=network-online.target
+Wants=network-online.target $lease_unit
 After=network-online.target cachefilesd.service
 
 [Mount]
 What=$nas_server:$path
 Where=$path
-Type=nfs4
-Options=nfsvers=4.2,proto=tcp,nconnect=4,hard,timeo=150,retrans=3,noatime,nocto,acregmin=60,acregmax=600,acdirmin=60,acdirmax=600,fsc,_netdev,x-gvfs-show,x-gvfs-name=$share,x-gvfs-icon=drive-harddisk
+Type=nfs
+Options=nfsvers=3,proto=tcp,port=2049,mountport=20048,mountproto=tcp,nconnect=4,hard,timeo=50,retrans=3,noatime,nocto,actimeo=3600,local_lock=all,fsc,_netdev,x-gvfs-show,x-gvfs-name=$share,x-gvfs-icon=drive-harddisk
 TimeoutSec=20
 EOF
     put "$unit_dir/$name.automount" 644 <<EOF
@@ -559,9 +571,32 @@ TimeoutIdleSec=15min
 WantedBy=remote-fs.target
 EOF
   done
+  # NFSv3 keeps no lease, and the desktop's sleep guard counts NFSv4 leases
+  # to know the laptop is using a share. This small read-only v4.1 mount
+  # holds one for as long as a share is mounted. omarchy-nas-prewarm also
+  # reads Steam's manifests through it: it caches attributes for seconds,
+  # not an hour, so a game updated on the desktop shows here right away.
+  put "$unit_dir/$lease_unit" 644 <<EOF
+[Unit]
+Description=Hold an NFSv4 lease on the desktop while its games are mounted
+Wants=network-online.target
+After=network-online.target
+StopWhenUnneeded=yes
+
+[Mount]
+What=$nas_server:$nas_root/SteamLibrary
+Where=$lease_dir
+Type=nfs4
+Options=nfsvers=4.1,proto=tcp,ro,soft,timeo=50,retrans=2,noatime,_netdev
+TimeoutSec=20
+EOF
   install_local_tools
   [[ $local_prefixes == true ]] && install_local_prefixes
+  put "$bin_dir/omarchy-nas-prewarm" 755 <"$component_dir/omarchy-nas-prewarm"
+  put "$bin_dir/omarchy-nas-bench" 755 <"$component_dir/omarchy-nas-bench"
+  put "$unit_dir/omarchy-nas-prewarm.service" 644 <"$component_dir/omarchy-nas-prewarm.service"
   as_root "$systemctl_cmd" daemon-reload
+  enable_now omarchy-nas-prewarm.service
   enable_now "$(mount_unit_name "$cache_dir" .mount)" cachefilesd.service
   for share in "${nas_shares[@]}"; do
     enable_now "$(mount_unit_name "$nas_root/$share" .automount)"
@@ -617,6 +652,9 @@ check_client() {
       && ok "game prefixes run from the laptop and sync to the desktop" \
       || fail "omarchy-nas-prefixes service or its sync timer is not set up"
   fi
+  same "$component_dir/omarchy-nas-prewarm" "$bin_dir/omarchy-nas-prewarm" \
+    && "$systemctl_cmd" is-active --quiet omarchy-nas-prewarm.service \
+    && ok "games' file metadata prewarmed as they start" || fail "omarchy-nas-prewarm missing, outdated or not running"
   [[ -f $statfs_lib ]] && ok "free-space cache built ($statfs_lib)" || fail "free-space cache missing (run install)"
   check_bar_plugin
   check_steam_sync pull
@@ -648,7 +686,7 @@ case "$role:$action" in
     ;;
   server:dry-run)
     say "Install nfs-utils and netdata; export ${nas_shares[*]} under $nas_root to $nas_client (NFSv4 only)"
-    say "Open TCP 2049 and 19999 to $nas_lan in ufw; block sleep while the laptop has a share mounted"
+    say "Open TCP 2049, 20048 and 19999 to $nas_lan in ufw; block sleep while the laptop has a share mounted"
     say "Netdata: local only (no Cloud), accepts the laptop's stream"
     say "Export the Steam setup (games, Proton choices, launch options, shortcuts) into the share every 5 min"
     ;;
@@ -665,12 +703,14 @@ case "$role:$action" in
   client:check) check_client ;;
   client:dry-run)
     say "Install nfs-utils, netdata and cachefilesd (AUR); create a ${cache_gb}G cache image"
-    say "Mount ${nas_shares[*]} from $nas_server on demand at $nas_root (NFSv4.2, hard, fsc)"
+    say "Mount ${nas_shares[*]} from $nas_server on demand at $nas_root (NFSv3, hard, fsc, attributes cached 1 h; a v4.1 lease mount for the sleep guard)"
+    say "Prewarm each game's file metadata as it starts (omarchy-nas-prewarm)"
     say "Netdata streams to $nas_server"
     say "Pull the desktop's Steam setup when it changes (new games, shortcuts, launch options), every 5 min"
     ;;
   client:uninstall)
-    as_root "$systemctl_cmd" disable --now omarchy-nas-prefixes-sync.timer omarchy-nas-prefixes.service 2>/dev/null
+    as_root "$systemctl_cmd" disable --now omarchy-nas-prefixes-sync.timer omarchy-nas-prefixes.service omarchy-nas-prewarm.service 2>/dev/null
+    as_root rm -f -- "$bin_dir/omarchy-nas-prewarm" "$bin_dir/omarchy-nas-bench" "$unit_dir/omarchy-nas-prewarm.service"
     "$systemctl_cmd" --user disable --now omarchy-nas-steam-pull.timer 2>/dev/null
     rm -f -- "$user_unit_dir/omarchy-nas-steam-pull.service" "$user_unit_dir/omarchy-nas-steam-pull.timer"
     as_root rm -f -- "$bin_dir/omarchy-nas-prefixes" "$unit_dir/omarchy-nas-prefixes.service" \
@@ -681,6 +721,8 @@ case "$role:$action" in
       as_root "$systemctl_cmd" stop "$name.mount" 2>/dev/null
       as_root rm -f -- "$unit_dir/$name.automount" "$unit_dir/$name.mount"
     done
+    as_root "$systemctl_cmd" stop "$lease_unit" 2>/dev/null
+    as_root rm -f -- "$unit_dir/$lease_unit"
     as_root "$systemctl_cmd" daemon-reload
     say "Shares unmounted and removed. The cache image stays at ${cache_image#"$rootfs"}"
     ;;

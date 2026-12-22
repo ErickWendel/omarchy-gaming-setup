@@ -233,7 +233,7 @@ def client(c):
         for line in open(MOUNTSTATS):
             if line.startswith("device "):
                 parts = line.split()
-                device = parts[4] if len(parts) > 4 and parts[7:8] == ["nfs4"] else None
+                device = parts[4] if len(parts) > 7 and parts[7] in ("nfs", "nfs4") else None
                 if device and device.startswith(root + "/"):
                     mounted.append(device[len(root) + 1:][:64])
                 else:

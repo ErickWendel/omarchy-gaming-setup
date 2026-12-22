@@ -1,0 +1,97 @@
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+PREWARM = Path(__file__).parents[1] / "components/nas/omarchy-nas-prewarm"
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("omarchy_nas_prewarm", str(PREWARM))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class PrewarmTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.m = load()
+        self.m.PROC = str(self.dir / "proc")
+        self.m.LEASE_DIR = str(self.dir / "lease")
+        (self.dir / "proc").mkdir()
+        (self.dir / "lease/steamapps").mkdir(parents=True)
+        self.root = str(self.dir / "games")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def process(self, pid, *args):
+        (self.dir / "proc" / str(pid)).mkdir()
+        (self.dir / "proc" / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in args) + b"\0")
+
+    def manifest(self, appid, build):
+        (self.dir / f"lease/steamapps/appmanifest_{appid}.acf").write_text(
+            f'"AppState"\n{{\n\t"appid"\t\t"{appid}"\n\t"buildid"\t\t"{build}"\n}}\n')
+
+    def test_prewarm_walks_every_folder(self):
+        game = self.dir / "game"
+        (game / "a/b").mkdir(parents=True)
+        for path in ("x.bin", "a/y.bin", "a/b/z.bin"):
+            (game / path).write_bytes(b"1")
+        self.assertIn("3 files, 3 folders", self.m.prewarm(str(game)))
+
+    def test_launches_finds_game_folders_on_the_share(self):
+        exe = f"{self.root}/SteamLibrary/steamapps/common/Cyberpunk 2077/bin/x64/Cyberpunk2077.exe"
+        self.process(10, "reaper", "SteamLaunch", "AppId=1091500", "--", "proton", "waitforexitandrun", exe)
+        self.process(11, "/bin/sh", "-c", f'nfsmw-wheel-wrapper reaper SteamLaunch AppId=3000485560 -- "{self.root}/Games/NFS Most Wanted/speed.exe"')
+        self.process(12, "reaper", "SteamLaunch", "AppId=5", "--", "/home/me/local-game/game.exe")  # not on the share
+        self.process(13, "bash")
+        found = sorted(self.m.launches(self.root))
+        self.assertEqual(found, [
+            (10, "1091500", f"{self.root}/SteamLibrary/steamapps/common/Cyberpunk 2077"),
+            (11, "3000485560", f"{self.root}/Games/NFS Most Wanted"),
+        ])
+
+    def test_tick_prewarms_each_launch_once(self):
+        self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", f"{self.root}/Games/G/g.exe")
+        runs, state, seen = [], {}, set()
+        run = lambda folder: runs.append(folder) or "ok"
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1000)
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1001)
+        self.assertEqual(runs, [f"{self.root}/Games/G"])
+
+    def test_relaunch_soon_after_reuses_the_prewarm(self):
+        runs, state, seen = [], {}, set()
+        run = lambda folder: runs.append(folder) or "ok"
+        self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", f"{self.root}/Games/G/g.exe")
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1000)
+        os.rename(self.dir / "proc/10", self.dir / "proc/20")  # game quit, started again
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1100)
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1100 + self.m.REPEAT_AFTER)
+        os.rename(self.dir / "proc/20", self.dir / "proc/30")
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 2000 + self.m.REPEAT_AFTER)
+        self.assertEqual(len(runs), 2)
+
+    def test_new_build_drops_cached_attributes_first(self):
+        exe = f"{self.root}/SteamLibrary/steamapps/common/G/g.exe"
+        events, state, seen = [], {}, set()
+        run = lambda folder: events.append("prewarm") or "ok"
+        drop = lambda: events.append("drop")
+        self.manifest(7, 100)
+        self.process(10, "reaper", "SteamLaunch", "AppId=7", "--", exe)
+        self.m.tick(self.root, state, seen, run, drop=drop, now=lambda: 1000)
+        self.assertEqual(events, ["prewarm"])  # first sighting: nothing to compare with
+        os.rename(self.dir / "proc/10", self.dir / "proc/20")
+        self.manifest(7, 101)  # Steam updated the game on the desktop
+        self.m.tick(self.root, state, seen, run, drop=drop, now=lambda: 1001)
+        self.assertEqual(events, ["prewarm", "drop", "prewarm"])
+        self.assertEqual(state["7"]["build"], "101")
+
+
+if __name__ == "__main__":
+    unittest.main()
