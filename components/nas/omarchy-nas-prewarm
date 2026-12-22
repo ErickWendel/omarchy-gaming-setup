@@ -1,55 +1,81 @@
 #!/usr/bin/env python3
 """Laptop side: load a game folder's metadata from the share, no file data.
 
-    omarchy-nas-prewarm <folder> [--workers N]   prewarm one folder now
-    omarchy-nas-prewarm --watch                  service: prewarm each game
-                                                 from the share as it starts
+    omarchy-nas-prewarm <folder> [--refresh] [--workers N]
+                                 prewarm one folder now; --refresh first asks
+                                 the desktop for fresh attributes
+    omarchy-nas-prewarm --watch  user service: prewarm each game from the
+                                 share as it starts
 
 A game's loader opens thousands of files one after another, and over the
 share each first open costs round trips to the desktop: a LOOKUP for the
 name and an ACCESS for the permission check, ~4 ms each on Wi-Fi. This walks
-the folder with many requests in flight instead: listing every directory
-(names and attributes come back with the listing) and opening and closing
-every file, which fills the kernel's permission cache, so it holds both
-answers. With the mounts' hour-long
+the folder with many requests in flight instead: it lists every directory
+(names and attributes come back with the listing) and opens and closes every
+file, which fills the kernel's permission cache. With the mounts' hour-long
 attribute cache (actimeo=3600) and nocto, the game's own opens then go to
 the desktop zero times. File contents are not read: the files a game reads
 come once from the desktop and after that from FS-Cache on the SSD.
 
 Measured on Forza Horizon 5 (22k files, 3k folders) over Wi-Fi, page cache
-dropped as after a boot: opening 3,000 of its files took 27 s on NFS 4.1,
-and 0.03 s with no NFS requests at all on NFSv3 after this ran.
+dropped as after a boot: the walk takes 3.4 s, a repeat 0.5 s with no NFS
+requests, and opening 3,000 of its files then takes 0.04 s with none either
+(27 s on NFS 4.1 without it).
 
---watch runs as root (omarchy-nas-prewarm.service). Every second it looks
-for new Steam launches (SteamLaunch AppId=..., which non-Steam shortcuts use
-too) whose command line names a folder on the share, and prewarms that
-folder as NAS_USER: the kernel caches permission checks per user, so root's
-would not help the game. Before that, for a Steam game, it reads the build
-id from its appmanifest through the lease mount (attributes cached for
-seconds there, not an hour); when the build changed since the last launch,
-Steam updated the game on the desktop, so cached attributes are dropped
-first and the game never sees a stale file size.
+Two kernel rules shape how it runs:
+- Every access() call goes to the server, so files are opened instead (NFSv3
+  sends no OPEN or CLOSE).
+- A cached permission answer is ignored by a process whose login is newer
+  than the answer. So --watch is a user service (omarchy-nas-prewarm.service
+  in systemd --user), not root running a fresh login per game: it shares the
+  login of the session Steam runs in, and the game uses its answers.
+
+--watch looks every second for new Steam launches (SteamLaunch AppId=...,
+which non-Steam shortcuts use too) whose command line names a folder on the
+share. For a Steam game it first reads the build id from its appmanifest
+through the lease mount (attributes cached for seconds there, not an hour).
+When the build changed since the last launch, Steam updated the game on the
+desktop, so every file's attributes are fetched fresh (statx with
+AT_STATX_FORCE_SYNC) before the walk, and the game never sees a stale size.
 """
+import ctypes
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 CONF = os.environ.get("OMARCHY_NAS_CONF", "/etc/omarchy-nas.conf")
-STATE = os.environ.get("OMARCHY_NAS_PREWARM_STATE", "/var/lib/omarchy-nas/prewarm.json")
+STATE = os.environ.get(
+    "OMARCHY_NAS_PREWARM_STATE",
+    os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                 "omarchy-nas", "prewarm.json"))
 LEASE_DIR = os.environ.get("OMARCHY_NAS_LEASE_DIR", "/run/omarchy-nas/lease")
 PROC = os.environ.get("OMARCHY_NAS_PROC", "/proc")
 
+AT_FDCWD = -100
+AT_SYMLINK_NOFOLLOW = 0x100
+AT_STATX_FORCE_SYNC = 0x2000
+STATX_BASIC_STATS = 0x7FF
+_libc = ctypes.CDLL(None, use_errno=True)
 
-def prewarm(root: str, workers: int = 64) -> str:
+
+def force_sync_stat(path: str) -> None:
+    """Ask the server for this file's attributes now, whatever is cached."""
+    buf = ctypes.create_string_buffer(256)
+    _libc.statx(AT_FDCWD, os.fsencode(path), AT_SYMLINK_NOFOLLOW | AT_STATX_FORCE_SYNC,
+                STATX_BASIC_STATS, buf)
+
+
+def prewarm(root: str, workers: int = 64, refresh: bool = False) -> str:
     start = time.monotonic()
     files: list[str] = []
 
     def listdir(path: str) -> list[str]:
         subdirs = []
+        if refresh:
+            force_sync_stat(path)
         try:
             with os.scandir(path) as entries:
                 for entry in entries:
@@ -65,9 +91,8 @@ def prewarm(root: str, workers: int = 64) -> str:
         return subdirs
 
     def check(path: str) -> None:
-        # Open and close, not access(): the kernel sends every access() to
-        # the server (so server-side permission changes count), while an
-        # open uses the cached answer, and NFSv3 has no OPEN/CLOSE requests.
+        if refresh:
+            force_sync_stat(path)
         try:
             os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY))
         except OSError:
@@ -81,7 +106,7 @@ def prewarm(root: str, workers: int = 64) -> str:
             dirs += len(level)
         list(pool.map(check, files, chunksize=64))
     return (f"{len(files)} files, {dirs} folders in "
-            f"{time.monotonic() - start:.1f} s ({root})")
+            f"{time.monotonic() - start:.1f} s{' (refreshed)' if refresh else ''} ({root})")
 
 
 def read_conf() -> dict:
@@ -143,35 +168,29 @@ def save_state(state: dict) -> None:
     os.replace(tmp, STATE)
 
 
-def drop_attributes() -> None:
-    with open("/proc/sys/vm/drop_caches", "w") as f:
-        f.write("2")
-
-
-def tick(root: str, state: dict, seen: set, run, drop=drop_attributes, now=time.time) -> list:
+def tick(root: str, state: dict, seen: set, run, now=time.time) -> list:
     """One pass of --watch: prewarm newly started games; returns log lines.
 
-    A game counts as started when its app id shows up with no process of it
-    running a second ago: one launch can start several SteamLaunch processes.
+    run(folder, refresh) does the walk. A game counts as started when its app
+    id shows up with no process of it running a second ago: one launch can
+    start several SteamLaunch processes.
     """
     log, current = [], set()
-    for pid, appid, folder in launches(root):
+    for _pid, appid, folder in launches(root):
         if appid in current or appid in seen:
             current.add(appid)
             continue
         current.add(appid)
         game = state.setdefault(appid, {})
         build = buildid(appid)
-        if build and game.get("build") and build != game["build"]:
-            # Steam updated it on the desktop: forget the hour-long attributes.
-            drop()
-            log.append(f"{appid} changed (build {game['build']} -> {build}); dropped cached attributes")
+        refresh = bool(build and game.get("build") and build != game["build"])
+        if refresh:
+            log.append(f"{appid} changed on the desktop (build {game['build']} -> {build})")
         if build:
             game["build"] = build
-        # Every launch, even right after the last one: whatever is still
-        # cached answers locally, so a repeat costs about a second, and after
-        # a boot or a cache drop nothing is skipped.
-        log.append(run(folder))
+        # Every launch, even right after the last one: what is still cached
+        # answers locally, so a repeat costs about a second.
+        log.append(run(folder, refresh))
         game["at"] = now()
     seen.clear()
     seen.update(current)  # app ids running now; one that stops can start again
@@ -179,25 +198,13 @@ def tick(root: str, state: dict, seen: set, run, drop=drop_attributes, now=time.
 
 
 def watch() -> int:
-    conf = read_conf()
-    root = conf.get("NAS_ROOT", "/wdblack_4TB")
-    user = conf.get("NAS_USER")
-    if not user:
-        print(f"omarchy-nas-prewarm: NAS_USER missing from {CONF}", file=sys.stderr)
-        return 1
-
-    def run(folder: str) -> str:
-        result = subprocess.run(
-            ["runuser", "-u", user, "--", sys.executable, os.path.abspath(__file__), folder],
-            capture_output=True, text=True)
-        return (result.stdout or result.stderr).strip()
-
+    root = read_conf().get("NAS_ROOT", "/wdblack_4TB")
     state, seen = load_state(), set()
     print(f"omarchy-nas-prewarm: watching for games from {root}", flush=True)
     while True:
-        log = tick(root, state, seen, run)
+        log = tick(root, state, seen, lambda folder, refresh: prewarm(folder, refresh=refresh))
         for line in log:
-            print(line if line.startswith("omarchy-nas-prewarm") else f"omarchy-nas-prewarm: {line}", flush=True)
+            print(f"omarchy-nas-prewarm: {line}", flush=True)
         if log:
             save_state(state)
         time.sleep(1)
@@ -207,15 +214,18 @@ def main() -> int:
     args = sys.argv[1:]
     if args == ["--watch"]:
         return watch()
-    workers = 64
+    workers, refresh = 64, False
     if "--workers" in args:
         i = args.index("--workers")
         workers = int(args[i + 1])
         del args[i : i + 2]
+    if "--refresh" in args:
+        args.remove("--refresh")
+        refresh = True
     if len(args) != 1 or not os.path.isdir(args[0]):
-        print("usage: omarchy-nas-prewarm <folder> [--workers N] | --watch", file=sys.stderr)
+        print("usage: omarchy-nas-prewarm <folder> [--refresh] [--workers N] | --watch", file=sys.stderr)
         return 2
-    print(f"omarchy-nas-prewarm: {prewarm(args[0], workers)}", flush=True)
+    print(f"omarchy-nas-prewarm: {prewarm(args[0], workers, refresh)}", flush=True)
     return 0
 
 

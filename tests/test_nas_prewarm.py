@@ -60,48 +60,53 @@ class PrewarmTests(unittest.TestCase):
     def test_tick_prewarms_each_launch_once(self):
         self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", f"{self.root}/Games/G/g.exe")
         runs, state, seen = [], {}, set()
-        run = lambda folder: runs.append(folder) or "ok"
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1000)
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1001)
+        run = lambda folder, refresh: runs.append(folder) or "ok"
+        self.m.tick(self.root, state, seen, run, now=lambda: 1000)
+        self.m.tick(self.root, state, seen, run, now=lambda: 1001)
         self.assertEqual(runs, [f"{self.root}/Games/G"])
 
     def test_every_launch_is_prewarmed(self):
         runs, state, seen = [], {}, set()
-        run = lambda folder: runs.append(folder) or "ok"
+        run = lambda folder, refresh: runs.append(folder) or "ok"
         self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", f"{self.root}/Games/G/g.exe")
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1000)
+        self.m.tick(self.root, state, seen, run, now=lambda: 1000)
         os.rename(self.dir / "proc/10", self.dir / "gone")  # game quit
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1001)
+        self.m.tick(self.root, state, seen, run, now=lambda: 1001)
         os.rename(self.dir / "gone", self.dir / "proc/20")  # and started again
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1002)
+        self.m.tick(self.root, state, seen, run, now=lambda: 1002)
         self.assertEqual(len(runs), 2)
 
     def test_one_launch_with_several_processes_is_prewarmed_once(self):
         runs, state, seen = [], {}, set()
-        run = lambda folder: runs.append(folder) or "ok"
+        run = lambda folder, refresh: runs.append(folder) or "ok"
         exe = f"{self.root}/Games/G/g.exe"
         self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", exe)
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1000)
+        self.m.tick(self.root, state, seen, run, now=lambda: 1000)
         self.process(11, "steam-launch-wrapper", "SteamLaunch", "AppId=1", "--", exe)  # same launch
-        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1001)
+        self.m.tick(self.root, state, seen, run, now=lambda: 1001)
         self.assertEqual(len(runs), 1)
 
-    def test_new_build_drops_cached_attributes_first(self):
+    def test_new_build_refreshes_attributes_first(self):
         exe = f"{self.root}/SteamLibrary/steamapps/common/G/g.exe"
-        events, state, seen = [], {}, set()
-        run = lambda folder: events.append("prewarm") or "ok"
-        drop = lambda: events.append("drop")
+        calls, state, seen = [], {}, set()
+        run = lambda folder, refresh: calls.append(refresh) or "ok"
         self.manifest(7, 100)
         self.process(10, "reaper", "SteamLaunch", "AppId=7", "--", exe)
-        self.m.tick(self.root, state, seen, run, drop=drop, now=lambda: 1000)
-        self.assertEqual(events, ["prewarm"])  # first sighting: nothing to compare with
+        self.m.tick(self.root, state, seen, run, now=lambda: 1000)
+        self.assertEqual(calls, [False])  # first sighting: nothing to compare with
         os.rename(self.dir / "proc/10", self.dir / "gone")  # game quit
-        self.m.tick(self.root, state, seen, run, drop=drop, now=lambda: 1001)
+        self.m.tick(self.root, state, seen, run, now=lambda: 1001)
         self.manifest(7, 101)  # Steam updated the game on the desktop
         os.rename(self.dir / "gone", self.dir / "proc/20")
-        self.m.tick(self.root, state, seen, run, drop=drop, now=lambda: 1002)
-        self.assertEqual(events, ["prewarm", "drop", "prewarm"])
+        self.m.tick(self.root, state, seen, run, now=lambda: 1002)
+        self.assertEqual(calls, [False, True])
         self.assertEqual(state["7"]["build"], "101")
+
+    def test_refresh_walk_still_counts_everything(self):
+        game = self.dir / "game"
+        (game / "a").mkdir(parents=True)
+        (game / "a/x.bin").write_bytes(b"1")
+        self.assertIn("1 files, 2 folders", self.m.prewarm(str(game), refresh=True))
 
 
 if __name__ == "__main__":

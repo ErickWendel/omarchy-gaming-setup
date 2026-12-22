@@ -145,24 +145,33 @@ state. With attributes and permissions cached, opening a file sends nothing:
 | NFSv3, after the prewarm, reading 64 KB of each (FS-Cache) | 1.3 s | 0 |
 | Same files in the page cache | 0.13 s | 0 |
 
-**The prewarm.** `omarchy-nas-prewarm.service` watches for game launches
-(Steam games and non-Steam shortcuts both start as `SteamLaunch AppId=...`).
-For a game on the share, it lists every folder (names and attributes come
-with the listing) and opens and closes every file, 64 at a time, as the
-user who plays: the kernel caches permission checks per user. No file data
-is read. It opens files rather than calling `access()`, which the kernel
-always sends to the server, and runs once per game launch, though one launch
-can start several `SteamLaunch` processes. FH5's 22,140 files and 3,013 folders take 20 to 40 s, in parallel
-with Steam's own launch steps. Files the game reads come from the desktop
-once and then from FS-Cache, so nothing is downloaded that the game does not
-ask for. `omarchy-nas-prewarm <folder>` runs it by hand.
+**The prewarm.** `omarchy-nas-prewarm.service`, a user service, watches for
+game launches (Steam games and non-Steam shortcuts both start as
+`SteamLaunch AppId=...`). For a game on the share, it lists every folder
+(names and attributes come with the listing) and opens and closes every
+file, 64 at a time. No file data is read. FH5's 22,139 files and 3,013
+folders take 3.4 s cold (longer while the game itself loads beside it) and
+0.5 s when they are still cached, with no NFS requests. Files the game reads
+come from the desktop once and then from FS-Cache, so nothing is downloaded
+that the game does not ask for. `omarchy-nas-prewarm <folder>` runs it by
+hand.
+
+Two kernel rules decided how it runs. Every `access()` call goes to the
+server, so it opens files instead (NFSv3 sends no OPEN or CLOSE). A cached
+permission answer is ignored by a process that logged in after it was
+cached, and a root service starting the walk through `runuser` is a new
+login every time: each walk then re-asked the desktop about all 22k files
+(25,571 ACCESS requests on a fully warm launch). As a user service it
+shares the login of the session Steam runs in, so the game uses its answers.
 
 **Staleness.** Attributes are trusted for an hour (`actimeo=3600`, `nocto`).
 Before prewarming a Steam game, the service reads its build id through the
 lease mount, which caches for seconds. If Steam updated the game on the
-desktop since the last launch, it drops the cached attributes first. The
-prefix sync has its own NFSv3 view of `compatdata`, cached for 3 s, so a save
-made on the desktop is seen on its next pass.
+desktop since the last launch, the walk first fetches every file's
+attributes fresh (`statx` with `AT_STATX_FORCE_SYNC`), so the game never
+sees a stale size and FS-Cache drops the changed files. The prefix sync has
+its own NFSv3 view of `compatdata`, cached for 3 s, so a save made on the
+desktop is seen on its next pass.
 
 **The lease mount.** NFSv3 keeps no lease, and the desktop's sleep guard
 counts NFSv4 leases. A read-only v4.1 mount at `/run/omarchy-nas/lease` comes

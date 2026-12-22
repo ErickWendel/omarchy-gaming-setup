@@ -553,7 +553,7 @@ EOF
   # traffic at all: 3,000 of FH5's files in 0.03 s instead of 27 s.
   # actimeo=3600 + nocto: game files change only when Steam updates them on
   # the desktop, and one machine plays at a time, so attributes are trusted
-  # for an hour; omarchy-nas-prewarm drops them when a game's build changes.
+  # for an hour; omarchy-nas-prewarm refreshes them when a game's build changes.
   # local_lock=all: locks stay on the laptop (v3 locking would need lockd and
   # statd through the firewall, for files only one machine uses at a time).
   # hard: a dropped Wi-Fi link pauses the game instead of corrupting files;
@@ -612,9 +612,15 @@ EOF
   [[ $local_prefixes == true ]] && install_local_prefixes
   put "$bin_dir/omarchy-nas-prewarm" 755 <"$component_dir/omarchy-nas-prewarm"
   put "$bin_dir/omarchy-nas-bench" 755 <"$component_dir/omarchy-nas-bench"
-  put "$unit_dir/omarchy-nas-prewarm.service" 644 <"$component_dir/omarchy-nas-prewarm.service"
   as_root "$systemctl_cmd" daemon-reload
-  enable_now omarchy-nas-prewarm.service
+  # A user service, not root: the kernel ignores cached permission answers
+  # for a process that logged in after they were cached, so the prewarm must
+  # share the login of the session Steam runs in (see omarchy-nas-prewarm).
+  mkdir -p -- "$user_unit_dir" && cp -- "$component_dir/omarchy-nas-prewarm.service" "$user_unit_dir/" \
+    || die "cannot write $user_unit_dir/omarchy-nas-prewarm.service"
+  "$systemctl_cmd" --user daemon-reload || true
+  "$systemctl_cmd" --user enable omarchy-nas-prewarm.service >/dev/null 2>&1
+  "$systemctl_cmd" --user restart omarchy-nas-prewarm.service || say "omarchy-nas-prewarm did not start; see journalctl --user -u omarchy-nas-prewarm"
   enable_now "$(mount_unit_name "$cache_dir" .mount)" cachefilesd.service
   for share in "${nas_shares[@]}"; do
     enable_now "$(mount_unit_name "$nas_root/$share" .automount)"
@@ -671,7 +677,7 @@ check_client() {
       || fail "omarchy-nas-prefixes service or its sync timer is not set up"
   fi
   same "$component_dir/omarchy-nas-prewarm" "$bin_dir/omarchy-nas-prewarm" \
-    && "$systemctl_cmd" is-active --quiet omarchy-nas-prewarm.service \
+    && "$systemctl_cmd" --user is-active --quiet omarchy-nas-prewarm.service \
     && ok "games' file metadata prewarmed as they start" || fail "omarchy-nas-prewarm missing, outdated or not running"
   [[ -f $statfs_lib ]] && ok "free-space cache built ($statfs_lib)" || fail "free-space cache missing (run install)"
   check_bar_plugin
@@ -727,8 +733,10 @@ case "$role:$action" in
     say "Pull the desktop's Steam setup when it changes (new games, shortcuts, launch options), every 5 min"
     ;;
   client:uninstall)
-    as_root "$systemctl_cmd" disable --now omarchy-nas-prefixes-sync.timer omarchy-nas-prefixes.service omarchy-nas-prewarm.service 2>/dev/null
-    as_root rm -f -- "$bin_dir/omarchy-nas-prewarm" "$bin_dir/omarchy-nas-bench" "$unit_dir/omarchy-nas-prewarm.service"
+    as_root "$systemctl_cmd" disable --now omarchy-nas-prefixes-sync.timer omarchy-nas-prefixes.service 2>/dev/null
+    "$systemctl_cmd" --user disable --now omarchy-nas-prewarm.service 2>/dev/null
+    rm -f -- "$user_unit_dir/omarchy-nas-prewarm.service"
+    as_root rm -f -- "$bin_dir/omarchy-nas-prewarm" "$bin_dir/omarchy-nas-bench"
     "$systemctl_cmd" --user disable --now omarchy-nas-steam-pull.timer 2>/dev/null
     rm -f -- "$user_unit_dir/omarchy-nas-steam-pull.service" "$user_unit_dir/omarchy-nas-steam-pull.timer"
     as_root "$systemctl_cmd" stop "$(mount_unit_name /run/omarchy-nas/compatdata .mount)" 2>/dev/null
