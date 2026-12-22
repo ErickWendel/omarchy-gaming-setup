@@ -160,6 +160,7 @@ prefixes() {
   OMARCHY_NAS_CONF="$pf/conf" OMARCHY_NAS_LIBRARY="$lib" OMARCHY_NAS_SHARED_VIEW="$desk" \
     OMARCHY_NAS_PREFIX_DIR="$pf/local" OMARCHY_NAS_SHADER_DIR="$pf/shader" OMARCHY_NAS_PREFIX_STATE="$pf/state" \
     OMARCHY_NAS_MOUNT="$bin/fmount" OMARCHY_NAS_UMOUNT="$bin/fumount" OMARCHY_NAS_MOUNTPOINT="$bin/fmountpoint" \
+    OMARCHY_NAS_PLAYING_PATTERN="${playing_pattern:-omarchy-nas-test-no-game-$$}" \
     OMARCHY_NAS_AS_USER="" "$nas/omarchy-nas-prefixes" "$@" >/dev/null
 }
 prefixes start
@@ -169,6 +170,10 @@ grep -qxF "$lib/shadercache/100" "$marks" || fail "local shader cache not bound"
 [[ $(cat "$pf/shader/100/nv/cache" 2>/dev/null) == built ]] || fail "existing shader cache not copied"
 [[ -e $pf/local/200 ]] && fail "a prefix without a Steam manifest was taken"
 sleep 1; echo played >"$pf/local/100/pfx/save.dat"
+sleep 30 & game=$!   # a game running: its sleep command line stands in for SteamLaunch
+playing_pattern="^sleep 30$" prefixes sync
+[[ $(cat "$desk/100/pfx/save.dat") == old ]] || fail "prefix uploaded while a game was running"
+kill "$game"; wait "$game" 2>/dev/null || true
 prefixes sync
 [[ $(cat "$desk/100/pfx/save.dat") == played ]] || fail "laptop changes not uploaded"
 echo desktop >"$desk/100/pfx/save.dat"; touch -d "@$(( $(date +%s) + 30 ))" "$desk/100/pfx/user.reg" "$desk/100/pfx/save.dat"
