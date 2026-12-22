@@ -221,5 +221,84 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(seen["timeout"], thinq.TIMEOUT)
 
 
+class JetTest(unittest.TestCase):
+    STORE = {"refresh_token": "r", "thinq2": "https://aic-service.lgthinq.com:46030/v1/",
+             "oauth_base": "https://us.lgeapi.com/", "access_token": "a", "expires_at": 4102444800,
+             "deviceId": "2ff02295-b7ec-16df-b490-1c392918ce6f"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        patcher = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.tmp.name, "XDG_CACHE_HOME": self.tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_without_private_login_jet_is_null_and_refused(self):
+        self.assertIsNone(thinq.jet_state(CFG))
+        with self.assertRaises(thinq.ThinQError) as err:
+            thinq.jet_control(CFG, STATE, "on")
+        self.assertEqual(err.exception.code, "private-not-configured")
+
+    def test_jet_reads_the_snapshot_and_sends_control_sync(self):
+        thinq.write_private(thinq.private_path(), dict(self.STORE))
+        calls = []
+
+        def fake(method, url, headers, data=None):
+            calls.append((method, url, json.loads(data) if data else None, headers.get("x-emp-token")))
+            return {"resultCode": "0000", "result": {"snapshot": {"airState.wMode.jet": 1.0}}}
+
+        with mock.patch.object(thinq, "v2_http", fake):
+            self.assertTrue(thinq.jet_state(CFG))
+            sent = thinq.jet_control(CFG, STATE, "off")
+        self.assertEqual(sent["sent"]["dataValue"], 0)
+        self.assertEqual(calls[-1][:3], ("POST", self.STORE["thinq2"] + f"service/devices/{self.STORE['deviceId']}/control-sync",
+                                         {"ctrlKey": "basicCtrl", "command": "Set", "dataKey": "airState.wMode.jet", "dataValue": 0}))
+        self.assertEqual(calls[-1][3], "a")
+
+    def test_jet_on_needs_cool_and_power(self):
+        thinq.write_private(thinq.private_path(), dict(self.STORE))
+        auto = dict(STATE, airConJobMode={"currentJobMode": "AUTO"})
+        off = dict(STATE, operation={"airConOperationMode": "POWER_OFF"})
+        with mock.patch.object(thinq, "v2_http", side_effect=AssertionError("no request expected")):
+            for state in (auto, off):
+                with self.assertRaises(thinq.ThinQError):
+                    thinq.jet_control(CFG, state, "on")
+
+    def test_expired_token_is_refreshed_once(self):
+        thinq.write_private(thinq.private_path(), dict(self.STORE))
+        answers = [thinq.ThinQError("0102", "expired"),
+                   {"access_token": "b", "expires_in": "3600"},
+                   {"account": {"userNo": "u1"}},
+                   {"resultCode": "0000", "result": {"snapshot": {"airState.wMode.jet": 0}}}]
+        seen = []
+
+        def fake(method, url, headers, data=None):
+            seen.append(url)
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(thinq, "v2_http", fake):
+            self.assertFalse(thinq.jet_state(CFG))
+        self.assertIn("oauth/1.0/oauth2/token", seen[1])
+        self.assertEqual(thinq.load_private()["access_token"], "b")
+
+    def test_unreachable_private_api_does_not_break_status(self):
+        thinq.write_private(thinq.private_path(), dict(self.STORE))
+        with mock.patch.object(thinq, "v2_http", side_effect=thinq.ThinQError("network", "down")):
+            self.assertIsNone(thinq.jet_state(CFG))
+
+    def test_store_with_foreign_hosts_is_ignored(self):
+        thinq.write_private(thinq.private_path(), dict(self.STORE, thinq2="https://example.invalid/"))
+        self.assertIsNone(thinq.load_private())
+
+    def test_pick_device(self):
+        acs = [{"deviceId": "a1", "alias": "Sala"}, {"deviceId": "b2", "alias": "Quarto"}]
+        self.assertEqual(thinq.v2_pick_device(CFG, acs), "b2")
+        self.assertEqual(thinq.v2_pick_device(CFG, acs[:1]), "a1")
+        self.assertIsNone(thinq.v2_pick_device(dict(CFG, name="Cozinha"), acs))
+
+
 if __name__ == "__main__":
     unittest.main()

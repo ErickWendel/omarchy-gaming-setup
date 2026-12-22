@@ -34,5 +34,6 @@
   "error.api": "Não foi possível falar com o ar pelo LG ThinQ (%1)",
   "error.control": "O ar recusou a mudança (%1)",
   "switch.eco": "Economia de energia",
-  "switch.swing": "Oscilação (cima/baixo)"
+  "switch.swing": "Oscilação (cima/baixo)",
+  "switch.jet": "Modo Jet"
 }

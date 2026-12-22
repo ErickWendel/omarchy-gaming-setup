@@ -14,7 +14,8 @@ directly instead:
 - The `erickwendel.thinq-ac` bar widget shows the mode icon and target
   temperature while the AC is on, and a dimmed AC icon while it is off.
   Right-click turns it on or off. Left-click opens a card with power, room
-  temperature, the target temperature (− / +), mode and fan speed. It only
+  temperature, the target temperature (− / +), mode, fan speed, energy saving,
+  swing and, with the private login below, Jet mode. It only
   offers the modes and fan speeds that this AC's profile lists.
 
 The AC is reached through LG's cloud (`api-<region>.lgthinq.com`), not over
@@ -62,6 +63,35 @@ omarchy-thinq refresh-profile # re-read modes/fan speeds (cached for a day)
 - Values sent are checked against the AC's profile; LG's answers are
   size-capped (1 MiB), the AC's name is stripped of markup characters, and
   nothing from the response goes into a shell command.
+
+## Jet mode (LG's private API)
+
+ThinQ Connect has no Jet mode for this AC (`RAC_056905_WW`): fan `POWER` is
+refused with 2201 and `longPowerWind` with 2207. The ThinQ app reaches it
+through LG's private API, which `omarchy-thinq` also speaks for this one switch.
+It is optional: the card shows **Jet mode** only after a private login, and only
+while the AC is in Cool, which is the only mode where Jet applies.
+
+```bash
+omarchy-thinq private-login   # LG email + password (hidden), or from lg.env
+omarchy-thinq jet on|off|toggle
+```
+
+- The login follows homebridge-lg-thinq 1.8.11. LG removed its `searchKey`
+  endpoint in September 2026, so EMP requests are signed by LG's SPX
+  `signature` service instead (as in rnikoopour/homebridge-lg-thinq PR #2).
+  LG's browser login now fails with "Mismatching Redirect URI", so only the
+  email and password login is used.
+- `~/.config/omarchy-thinq/private.json` (mode 600) keeps the refresh token,
+  the access token and the private id of the AC.
+- `~/.config/omarchy-thinq/lg.env` (mode 600) keeps `LG_EMAIL` and
+  `LG_PASSWORD` **in plain text**, so the helper can log in again on its own
+  when the refresh token stops working. Delete it to be asked every time.
+- If LG changes the private API again, `jet` becomes `null` in the status, the
+  switch disappears, and everything else keeps working over ThinQ Connect.
+
+Verified 2026-12-22: Jet on and off on the real AC, read back from the
+private API's `airState.wMode.jet`.
 
 ```bash
 components/thinq-ac/thinq-ac.sh check
