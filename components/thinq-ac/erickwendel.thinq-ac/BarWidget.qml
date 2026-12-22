@@ -36,6 +36,9 @@ BarWidget {
   // true/false, or null when this AC has no such switch.
   property var ecoOn: null
   property var swingOn: null
+  // Jet comes from LG's private API (omarchy-thinq private-login); null when
+  // that is not set up or not answering, and it only applies in Cool.
+  property var jetOn: null
 
   property bool popupOpen: false
   // Commands wait here while another one runs; a temperature waits for the
@@ -107,6 +110,7 @@ BarWidget {
     unit = data.unit === "F" ? "F" : "C"
     ecoOn = typeof data.eco === "boolean" ? data.eco : null
     swingOn = typeof data.swing === "boolean" ? data.swing : null
+    jetOn = typeof data.jet === "boolean" ? data.jet : null
   }
 
   // Each command is [what, value]; only values the card offers are sent, and
@@ -137,6 +141,7 @@ BarWidget {
   }
   function setSwitch(what, on) {
     if (what === "eco") ecoOn = on
+    else if (what === "jet") jetOn = on
     else swingOn = on
     send(what, on ? "on" : "off")
   }
@@ -437,6 +442,12 @@ BarWidget {
         }
       }
 
+      SwitchRow {
+        icon: "󰖝"
+        label: strings.t("switch.jet")
+        value: root.acMode === "COOL" ? root.jetOn : null
+        onFlipped: root.setSwitch("jet", !root.jetOn)
+      }
       SwitchRow {
         icon: "󰌪"
         label: strings.t("switch.eco")

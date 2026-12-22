@@ -34,5 +34,6 @@
   "error.api": "Cannot reach the AC through LG ThinQ (%1)",
   "error.control": "The AC refused the change (%1)",
   "switch.eco": "Energy saving",
-  "switch.swing": "Swing (up/down)"
+  "switch.swing": "Swing (up/down)",
+  "switch.jet": "Jet mode"
 }

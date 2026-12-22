@@ -7,6 +7,11 @@ standard library and talks to LG's official cloud API
 https://connect-pat.lgthinq.com. The AC is reached through LG's cloud, not over
 the local network.
 
+Jet mode is not in ThinQ Connect. It goes through the private API the ThinQ
+app uses (the one homebridge-lg-thinq follows), after `private-login` with the
+LG email and password. That part is optional: without it, or when LG breaks
+it, `jet` is null in the status and everything else keeps working.
+
   omarchy-thinq setup               ask for the token and country, pick the AC
   omarchy-thinq devices             list the air conditioners on the account
   omarchy-thinq status              print the AC state as one JSON line
@@ -15,6 +20,8 @@ the local network.
   omarchy-thinq fan LOW|MID|HIGH|AUTO|...
   omarchy-thinq eco on|off|toggle     energy saving (powerSave)
   omarchy-thinq swing on|off|toggle   up/down vane swing
+  omarchy-thinq private-login         sign in to LG's private API (for Jet)
+  omarchy-thinq jet on|off|toggle     Jet mode (Cool only; private API)
   omarchy-thinq temp <degrees>
 
 The token, country and device are kept in ~/.config/omarchy-thinq/config.json
@@ -25,6 +32,8 @@ from __future__ import annotations
 
 import base64
 import getpass
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -32,7 +41,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 import uuid
+from email.utils import formatdate
 from pathlib import Path
 
 # LG's public API key for ThinQ Connect, the same constant LG's own SDK
@@ -313,7 +324,9 @@ def status(cfg: dict) -> dict:
     state = request(cfg, "GET", f"devices/{cfg['deviceId']}/state")
     if not isinstance(state, dict):
         raise ThinQError("bad-response", "state is not an object")
-    return summarize(cfg, profile, state)
+    summary = summarize(cfg, profile, state)
+    summary["jet"] = jet_state(cfg)
+    return summary
 
 
 def control_payload(cfg: dict, profile: dict, state: dict, what: str, value: str) -> dict:
@@ -373,6 +386,8 @@ def control(cfg: dict, what: str, value: str) -> dict:
     state = request(cfg, "GET", f"devices/{cfg['deviceId']}/state")
     if not isinstance(state, dict):
         raise ThinQError("bad-response", "state is not an object")
+    if what == "jet":
+        return jet_control(cfg, state, value)
     payload = control_payload(cfg, profile, state, what, value)
     request(cfg, "POST", f"devices/{cfg['deviceId']}/control", payload)
     return {"ok": True, "sent": payload}
@@ -390,6 +405,337 @@ def list_acs(cfg: dict) -> list[dict]:
             found.append({"deviceId": device_id, "name": clean_text(info.get("alias")) or "AC",
                           "model": clean_text(info.get("modelName"))})
     return found
+
+
+# --- LG's private ThinQ v2 API (Jet mode) ------------------------------------
+# Request shapes from homebridge-lg-thinq 1.8.11 (lib/API.js, lib/Auth.js), with
+# the 2026-09 change where LG removed `searchKey` and signs EMP requests at its
+# SPX `signature` service (rnikoopour/homebridge-lg-thinq PR #2). These are the
+# app's own public constants, not secrets of this account.
+V2_GATEWAY_URL = "https://route.lgthinq.com:46030/v1/service/application/gateway-uri"
+V2_CLIENT_ID = "LGAO221A02"
+V2_OAUTH_SECRET = "c053c2a6ddeb7ad97cb0eed0dcb31cf8"
+V2_OAUTH_CLIENT_KEY = "LGAO722A02"
+V2_API_KEY = "VGhpblEyLjAgU0VSVklDRQ=="
+V2_API_CLIENT_ID = "c713ea8e50f657534ff8b9d373dfebfc2ed70b88285c26b8ade49868c0b164d9"
+V2_APPLICATION_KEY = "6V1V8H2BN5P9ZQGOI5DAQ92YZBDO3EK9"
+V2_AC_TYPE = 401
+V2_TOKEN_EXPIRED = "0102"
+JET_KEY = "airState.wMode.jet"
+LGEAPI_RE = re.compile(r"^https://[a-z0-9.-]+\.(lgeapi\.com|lgthinq\.com)(:\d+)?/")
+LANGUAGES = {"BR": "pt-BR", "PT": "pt-PT", "US": "en-US", "GB": "en-GB", "ES": "es-ES", "MX": "es-MX"}
+
+
+def private_path() -> Path:
+    return config_dir() / "private.json"
+
+
+def env_path() -> Path:
+    return config_dir() / "lg.env"
+
+
+def read_env() -> dict:
+    """LG_EMAIL and LG_PASSWORD from lg.env (mode 600), values taken verbatim."""
+    out = {}
+    try:
+        for line in env_path().read_text().splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() in ("LG_EMAIL", "LG_PASSWORD"):
+                out[key.strip()] = value
+    except OSError:
+        pass
+    return out
+
+
+def write_env(email: str, password: str) -> None:
+    env_path().parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(env_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"LG_EMAIL={email}\nLG_PASSWORD={password}\n")
+
+
+def load_private() -> dict | None:
+    try:
+        store = json.loads(private_path().read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(store, dict) or not isinstance(store.get("refresh_token"), str):
+        return None
+    for key in ("thinq2", "oauth_base"):
+        if not LGEAPI_RE.match(str(store.get(key, ""))):
+            return None
+    return store
+
+
+def v2_http(method: str, url: str, headers: dict, data: bytes | None = None) -> dict:
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            raw = resp.read(MAX_RESPONSE + 1)
+    except urllib.error.HTTPError as err:
+        raw = err.read(MAX_RESPONSE + 1)
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            raise ThinQError(f"private-{err.code}", "HTTP error") from None
+        code = str(payload.get("resultCode") or (payload.get("error") or {}).get("code") or err.code)
+        raise ThinQError(code, str(payload.get("returnMsg") or (payload.get("error") or {}).get("message") or "")[:200]) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        raise ThinQError("network", str(getattr(err, "reason", err))[:200]) from None
+    if len(raw) > MAX_RESPONSE:
+        raise ThinQError("too-large", "response over 1 MiB")
+    try:
+        payload = json.loads(raw) if raw else {}
+    except ValueError:
+        raise ThinQError("bad-response", "response is not JSON") from None
+    if not isinstance(payload, dict):
+        raise ThinQError("bad-response", "response is not an object")
+    code = payload.get("resultCode")
+    if code not in (None, "0000"):
+        raise ThinQError(str(code)[:16], str(payload.get("returnMsg") or "")[:200])
+    return payload
+
+
+def v2_sign(message: str, secret: str) -> str:
+    return base64.b64encode(hmac.new(secret.encode(), message.encode(), hashlib.sha1).digest()).decode()
+
+
+def v2_date() -> str:
+    return formatdate(usegmt=True).replace("GMT", "+0000")
+
+
+def v2_language(country: str) -> str:
+    return LANGUAGES.get(country, f"en-{country}")
+
+
+def v2_api_headers(country: str, store: dict | None = None) -> dict:
+    headers = {
+        "x-api-key": V2_API_KEY, "x-thinq-app-ver": "3.6.1200", "x-thinq-app-type": "NUTS",
+        "x-thinq-app-level": "PRD", "x-thinq-app-os": "ANDROID", "x-thinq-app-logintype": "LGE",
+        "x-service-code": "SVC202", "x-country-code": country, "x-language-code": v2_language(country),
+        "x-service-phase": "OP", "x-origin": "app-native", "x-model-name": "samsung/SM-G930L",
+        "x-os-version": "AOS/7.1.2", "x-app-version": "LG ThinQ/3.6.12110",
+        "x-message-id": message_id(), "user-agent": "okhttp/3.14.9",
+        "x-client-id": V2_API_CLIENT_ID, "Content-Type": "application/json", "Accept": "application/json",
+    }
+    if store:
+        headers["x-emp-token"] = store.get("access_token", "")
+        if store.get("user_no"):
+            headers["x-user-no"] = str(store["user_no"])
+        if store.get("client_id"):
+            headers["x-client-id"] = store["client_id"]
+    return headers
+
+
+def v2_gateway(country: str) -> dict:
+    result = v2_http("GET", V2_GATEWAY_URL, v2_api_headers(country)).get("result") or {}
+    for key in ("thinq2Uri", "empSpxUri", "empTermsUri"):
+        if not str(result.get(key, "")).startswith("https://"):
+            raise ThinQError("bad-response", f"gateway has no {key}")
+    return result
+
+
+def v2_refresh(store: dict, country: str) -> dict:
+    """New access token from the refresh token; the user number on first use."""
+    query = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": store["refresh_token"]})
+    date = v2_date()
+    token = v2_http("POST", store["oauth_base"] + "oauth/1.0/oauth2/token", {
+        "x-lge-app-os": "ADR", "x-lge-appkey": V2_CLIENT_ID, "x-lge-oauth-date": date,
+        "x-lge-oauth-signature": v2_sign(f"/oauth/1.0/oauth2/token?{query}\n{date}", V2_OAUTH_SECRET),
+        "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}, query.encode())
+    if not isinstance(token.get("access_token"), str):
+        raise ThinQError("private-auth", "no access token")
+    store["access_token"] = token["access_token"]
+    try:
+        lifetime = int(token.get("expires_in", 3600))
+    except (TypeError, ValueError):
+        lifetime = 3600
+    store["expires_at"] = int(time.time()) + max(60, lifetime) - 60
+    if not store.get("user_no"):
+        date = v2_date()
+        profile = v2_http("GET", store["oauth_base"] + "users/profile", {
+            "Accept": "application/json", "Authorization": "Bearer " + store["access_token"],
+            "X-Lge-Svccode": "SVC202", "X-Application-Key": V2_APPLICATION_KEY, "lgemp-x-app-key": V2_CLIENT_ID,
+            "X-Device-Type": "M01", "X-Device-Platform": "ADR", "x-lge-oauth-date": date,
+            "x-lge-oauth-signature": v2_sign(f"/users/profile\n{date}", V2_OAUTH_SECRET)})
+        store["user_no"] = str((profile.get("account") or {}).get("userNo", ""))
+        store["client_id"] = hashlib.sha256(f"{store['user_no']}{time.time()}".encode()).hexdigest()
+    write_private(private_path(), store)
+    return store
+
+
+def v2_emp_signature(spx: str, message: str) -> str:
+    url = spx + "signature?" + urllib.parse.urlencode(
+        {"kind": "oauth2", "timestamp": message, "key_name": "OAUTH_SECRETKEY", "sever_type": "OP"})
+    req = urllib.request.Request(url, headers={"Accept": "text/plain, */*"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            sig = resp.read(256).decode(errors="replace").strip()
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        raise ThinQError("private-auth", f"signature service: {err}"[:200]) from None
+    if not re.fullmatch(r"[A-Za-z0-9+/]{16,128}={0,2}", sig):
+        raise ThinQError("private-auth", "unexpected signature response")
+    return sig
+
+
+def v2_login(country: str, email: str, password: str) -> dict:
+    """Email and password login; returns the private store (refresh token, no password)."""
+    gw = v2_gateway(country)
+    spx = gw["empSpxUri"].rstrip("/") + "/"
+    headers = {
+        "Accept": "application/json", "X-Application-Key": V2_APPLICATION_KEY, "X-Client-App-Key": V2_CLIENT_ID,
+        "X-Lge-Svccode": "SVC709", "X-Device-Type": "M01", "X-Device-Platform": "ADR",
+        "X-Device-Language-Type": "IETF", "X-Device-Publish-Flag": "Y",
+        "X-Device-Country": gw.get("countryCode", country), "X-Device-Language": gw.get("languageCode", v2_language(country)),
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "Access-Control-Allow-Origin": "*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    pw_hash = hashlib.sha512(password.encode()).hexdigest()
+    pre = v2_http("POST", spx + "preLogin", headers, urllib.parse.urlencode({
+        "user_auth2": pw_hash,
+        "log_param": f"login request / user_id : {email} / third_party : null / svc_list : SVC202,SVC710 / 3rd_service : ",
+    }).encode())
+    headers["X-Signature"], headers["X-Timestamp"] = str(pre.get("signature", "")), str(pre.get("tStamp", ""))
+    account = v2_http("POST", gw["empTermsUri"].rstrip("/") + "/emp/v2.0/account/session/" + urllib.parse.quote(email, safe=""),
+                      headers, urllib.parse.urlencode({"user_auth2": pre.get("encrypted_pw", ""),
+                                                       "password_hash_prameter_flag": "Y",
+                                                       "svc_list": "SVC202,SVC710"}).encode()).get("account") or {}
+    date = v2_date()
+    emp = {"account_type": account.get("userIDType", ""), "client_id": V2_CLIENT_ID,
+           "country_code": account.get("country", country), "redirect_uri": "lgaccount.lgsmartthinq:/",
+           "response_type": "code", "state": "12345", "username": account.get("userID", "")}
+    path_query = "/emp/oauth2/authorize/empsession?" + urllib.parse.urlencode(emp)
+    authorize = v2_http("GET", "https://emp-oauth.lgecloud.com" + path_query, {
+        "lgemp-x-app-key": V2_OAUTH_CLIENT_KEY, "lgemp-x-date": date,
+        "lgemp-x-session-key": account.get("loginSessionID", ""),
+        "lgemp-x-signature": v2_emp_signature(spx, f"{path_query}\n{date}"),
+        "Accept": "application/json", "X-Device-Type": "M01", "X-Device-Platform": "ADR",
+        "Content-Type": "application/x-www-form-urlencoded", "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36"})
+    if authorize.get("status") != 1:
+        raise ThinQError("private-auth", str(authorize.get("message") or "authorize refused")[:200])
+    redirect = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(str(authorize.get("redirect_uri", ""))).query))
+    backend = urllib.parse.unquote(redirect.get("oauth2_backend_url", "")).rstrip("/") + "/"
+    if not LGEAPI_RE.match(backend):
+        raise ThinQError("private-auth", "unexpected OAuth backend")
+    query = urllib.parse.urlencode({"code": redirect.get("code", ""), "grant_type": "authorization_code",
+                                    "redirect_uri": emp["redirect_uri"]})
+    token = v2_http("POST", backend + "oauth/1.0/oauth2/token", {
+        "x-lge-app-os": "ADR", "x-lge-appkey": V2_CLIENT_ID, "x-lge-oauth-date": date,
+        "x-lge-oauth-signature": v2_sign(f"/oauth/1.0/oauth2/token?{query}\n{date}", V2_OAUTH_SECRET),
+        "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}, query.encode())
+    if not isinstance(token.get("refresh_token"), str):
+        raise ThinQError("private-auth", "no refresh token")
+    oauth_base = urllib.parse.unquote(str(token.get("oauth2_backend_url") or backend)).rstrip("/") + "/"
+    store = {"refresh_token": token["refresh_token"], "thinq2": gw["thinq2Uri"].rstrip("/") + "/",
+             "oauth_base": oauth_base if LGEAPI_RE.match(oauth_base) else backend}
+    return v2_refresh(store, country)
+
+
+def v2_session(cfg: dict, store: dict) -> dict:
+    """A store with a live access token: refresh it, or log in again from lg.env."""
+    if store.get("access_token") and int(store.get("expires_at", 0)) > time.time():
+        return store
+    try:
+        return v2_refresh(store, cfg["country"])
+    except ThinQError:
+        creds = read_env()
+        if not (creds.get("LG_EMAIL") and creds.get("LG_PASSWORD")):
+            raise
+        fresh = v2_login(cfg["country"], creds["LG_EMAIL"], creds["LG_PASSWORD"])
+        fresh["deviceId"] = store.get("deviceId")
+        write_private(private_path(), fresh)
+        return fresh
+
+
+def v2_call(cfg: dict, store: dict, method: str, path: str, body: dict | None = None) -> dict:
+    """One private API call; an expired token is refreshed and the call made once more."""
+    for attempt in (0, 1):
+        store = v2_session(cfg, store)
+        data = json.dumps(body).encode() if body is not None else None
+        try:
+            return v2_http(method, store["thinq2"] + path, v2_api_headers(cfg["country"], store), data)
+        except ThinQError as err:
+            if err.code != V2_TOKEN_EXPIRED or attempt:
+                raise
+            store["expires_at"] = 0
+    raise ThinQError("private-auth", "token refresh failed")
+
+
+def v2_devices(cfg: dict, store: dict) -> list[dict]:
+    homes = (v2_call(cfg, store, "GET", "service/homes").get("result") or {}).get("item") or []
+    found = []
+    for home in homes[:8]:
+        home_id = str(home.get("homeId", "")) if isinstance(home, dict) else ""
+        if not DEVICE_RE.match(home_id):
+            continue
+        devices = (v2_call(cfg, store, "GET", f"service/homes/{home_id}").get("result") or {}).get("devices") or []
+        found += [d for d in devices if isinstance(d, dict) and d.get("deviceType") == V2_AC_TYPE
+                  and DEVICE_RE.match(str(d.get("deviceId", "")))]
+    return found
+
+
+def v2_pick_device(cfg: dict, devices: list[dict]) -> str | None:
+    """The private API's id for the AC that config.json names (same name, else the only AC)."""
+    named = [d for d in devices if clean_text(d.get("alias")) == clean_text(cfg.get("name"))]
+    pool = named if len(named) == 1 else devices if len(devices) == 1 else []
+    return str(pool[0]["deviceId"]) if pool else None
+
+
+def jet_state(cfg: dict) -> bool | None:
+    """Jet on/off from the private API, or None when it is not set up or not answering."""
+    store = load_private()
+    if not store or not DEVICE_RE.match(str(store.get("deviceId", ""))):
+        return None
+    try:
+        snapshot = (v2_call(cfg, store, "GET", f"service/devices/{store['deviceId']}").get("result") or {}).get("snapshot") or {}
+    except ThinQError:
+        return None
+    value = snapshot.get(JET_KEY)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value >= 1
+
+
+def jet_control(cfg: dict, state: dict, value: str) -> dict:
+    store = load_private()
+    if not store or not DEVICE_RE.match(str(store.get("deviceId", ""))):
+        raise ThinQError("private-not-configured", "run omarchy-thinq private-login")
+    power = (state.get("operation") or {}).get("airConOperationMode")
+    mode = (state.get("airConJobMode") or {}).get("currentJobMode")
+    if value == "toggle":
+        current = jet_state(cfg)
+        value = "off" if current else "on"
+    if value not in ("on", "off"):
+        raise ThinQError("usage", "jet takes on, off or toggle")
+    if value == "on" and (power != "POWER_ON" or mode != "COOL"):
+        raise ThinQError("usage", "Jet works only while the AC is on in Cool mode")
+    body = {"ctrlKey": "basicCtrl", "command": "Set", "dataKey": JET_KEY, "dataValue": 1 if value == "on" else 0}
+    v2_call(cfg, store, "POST", f"service/devices/{store['deviceId']}/control-sync", body)
+    return {"ok": True, "sent": body}
+
+
+def private_login(cfg: dict) -> int:
+    creds = read_env()
+    email = creds.get("LG_EMAIL") or input("LG account email: ").strip()
+    password = creds.get("LG_PASSWORD") or getpass.getpass("LG password (hidden): ")
+    try:
+        store = v2_login(cfg["country"], email, password)
+        devices = v2_devices(cfg, store)
+    except ThinQError as err:
+        print(f"LG refused the private login: {err}", file=sys.stderr)
+        return 1
+    device_id = v2_pick_device(cfg, devices)
+    if not device_id:
+        print(f"Logged in, but cannot tell which of {len(devices)} air conditioners is {cfg.get('name')!r}.", file=sys.stderr)
+        return 1
+    store["deviceId"] = device_id
+    write_private(private_path(), store)
+    if not creds.get("LG_PASSWORD"):
+        write_env(email, password)
+        print(f"Saved the email and password in {env_path()} (mode 600) to log in again when the token ends.")
+    print(f"Private API ready for {cfg.get('name')}; Jet is {'on' if jet_state(cfg) else 'off'}.")
+    return 0
 
 
 def default_country() -> str:
@@ -467,7 +813,9 @@ def main(argv: list[str]) -> int:
         elif cmd == "refresh-profile":
             get_profile(cfg, refresh=True)
             emit(status(cfg))
-        elif cmd in ("power", "mode", "fan", "temp", *SWITCHES) and len(argv) == 3:
+        elif cmd == "private-login":
+            return private_login(cfg)
+        elif cmd in ("power", "mode", "fan", "temp", "jet", *SWITCHES) and len(argv) == 3:
             emit(control(cfg, cmd, argv[2]))
         else:
             raise ThinQError("usage", "see omarchy-thinq --help")
