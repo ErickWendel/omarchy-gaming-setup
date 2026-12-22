@@ -123,6 +123,13 @@ def read_conf() -> dict:
     return conf
 
 
+# Steam's own tools on the share. A launch's command line names them before
+# the game (reaper SteamLaunch AppId=N -- .../SteamLinuxRuntime_sniper/...
+# -- .../proton waitforexitandrun <game>), and the laptop runs them from its
+# SSD anyway (nas.sh local_tools).
+STEAM_TOOLS = re.compile(r"/steamapps/common/(SteamLinuxRuntime[^/]*|Proton[^/]*|Steamworks Shared)$")
+
+
 def launches(root: str):
     """(pid, appid, game folder) for each running Steam launch on the share."""
     folder = re.compile(re.escape(root) + r"/(SteamLibrary/steamapps/common|Games|Emulation)/[^/\x00\"']+")
@@ -137,9 +144,9 @@ def launches(root: str):
         if "SteamLaunch" not in cmd:
             continue
         appid = re.search(r"AppId=(\d+)", cmd)
-        found = folder.search(cmd)
+        found = next((m.group(0) for m in folder.finditer(cmd) if not STEAM_TOOLS.search(m.group(0))), None)
         if appid and found:
-            yield int(pid), appid.group(1), found.group(0)
+            yield int(pid), appid.group(1), found
 
 
 def buildid(appid: str):

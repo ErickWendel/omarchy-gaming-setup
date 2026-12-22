@@ -57,6 +57,15 @@ class PrewarmTests(unittest.TestCase):
             (11, "3000485560", f"{self.root}/Games/NFS Most Wanted"),
         ])
 
+    def test_launches_skips_steam_runtimes_before_the_game(self):
+        sniper = f"{self.root}/SteamLibrary/steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point"
+        proton = f"{self.root}/SteamLibrary/steamapps/common/Proton 9.0 (Beta)/proton"
+        game = f"{self.root}/Games/Need for Speed - Underground 2/SPEED2.exe"
+        self.process(20, "reaper", "SteamLaunch", "AppId=2674037821", "--", sniper, "--verb=waitforexitandrun", "--", proton, "waitforexitandrun", game)
+        self.process(21, "reaper", "SteamLaunch", "AppId=7", "--", sniper)  # only a runtime: nothing to prewarm
+        self.assertEqual(list(self.m.launches(self.root)),
+                         [(20, "2674037821", f"{self.root}/Games/Need for Speed - Underground 2")])
+
     def test_tick_prewarms_each_launch_once(self):
         self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", f"{self.root}/Games/G/g.exe")
         runs, state, seen = [], {}, set()
