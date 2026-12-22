@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Push the desktop's Steam setup to the laptop now, instead of waiting for the
+# laptop's own pull (omarchy-nas-steam, every few minutes and when it
+# connects). Run on the desktop:
+#   components/nas/steam-sync [user@]laptop.local
+# Exports the setup into the share, then has the laptop apply it: Steam there
+# is closed and started again, unless a game is running. Files it replaces on
+# the laptop are first copied to <file>.before-omarchy-nas.
+set -euo pipefail
+
+component_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=../../scripts/lib/machine.sh
+source "$component_dir/../../scripts/lib/machine.sh"
+
+host=${1:-$USER@$(machine_get nas.client)}
+"$component_dir/omarchy-nas-steam" export
+ssh -o BatchMode=yes "$host" 'command -v omarchy-nas-steam >/dev/null || { echo "omarchy-nas-steam missing on the laptop: run components/nas/nas.sh install there" >&2; exit 1; }; omarchy-nas-steam pull --force'

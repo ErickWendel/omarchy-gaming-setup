@@ -15,6 +15,9 @@ export NFSMW_D3DCOMPILER="$test_root/d3dcompiler_47_32.dll"
 export NFSMW_PROCESS=no-such-proc
 export NFSMW_STEAM_PROCESS=no-such-proc
 export NFSMW_BIN_DIR="$test_root/bin"
+export NFSMW_CONF="$test_root/nfsmw.conf"
+printf '{"nfsmw": {"dlss_host_size": "2048x1280"}}\n' >"$test_root/machine.json"
+export machine_json="$test_root/machine.json"
 export NFSMW_FFB_ZIP="$test_root/mw2005-immersion-pack-v0.30.0.zip"
 mkdir -p "$test_root/pack/scripts"
 printf '[FFB]\nGain=0.6\nMaxForce=0.85\nMinForce=0\nDevice=0\nForceSign=1\nUpdateHz=400\nRestartEffects=1\nRearSlide=0\nKerbs=0\nSurfaceRumble=0\nDamping=0.15\n' >"$test_root/pack/scripts/nfsmw_ffb.ini.default"
@@ -203,4 +206,12 @@ diff -r -x nfsmw_ffb.ini "$test_root/repack" "$g" >/dev/null || { diff -r -x nfs
 grep -q 'ReShade32.json' "$system_reg" && fail "layer still registered"
 grep -q '"vulkan-1"' "$user_reg" && fail "vulkan-1 override left"
 "$script" check >/dev/null || fail "check failed after revert"
+# The machine's DLSS host size is written at install and set before launch.
+grep -qx "DLSS_HOST_SIZE=2048x1280" "$NFSMW_CONF" || fail "install did not write the DLSS host size"
+w="$test_root/wrap/game"; mkdir -p "$w/host64"
+printf '[DLSS5Host]\r\nWindowHeight=1386\r\nWindowWidth=3416\r\n[GENERAL]\r\n' >"$w/host64/ReShade.ini"
+NFSMW_SYSFS_ROOT="$test_root/none" XDG_STATE_HOME="$test_root/state" \
+  "$repo_dir/components/nfsmw/nfsmw-wheel-wrapper" true "$w/speed.exe" || fail "wrapper failed"
+[[ $(cat "$w/host64/ReShade.ini") == $'[DLSS5Host]\r\nWindowHeight=1280\r\nWindowWidth=2048\r\n[GENERAL]\r' ]] \
+  || { od -c "$w/host64/ReShade.ini"; fail "wrapper did not set the DLSS host size"; }
 echo "nfsmw tests passed"

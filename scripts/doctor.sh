@@ -8,6 +8,8 @@ config_file="$repo_dir/config/machine.env"
 [[ -f "$config_file" ]] || config_file="$repo_dir/config/machine.example.env"
 # shellcheck source=../config/machine.example.env
 set -a; source "$config_file"; set +a
+# shellcheck source=lib/machine.sh
+source "$repo_dir/scripts/lib/machine.sh"
 
 failed=()
 ok() { printf 'OK   %s\n' "$*"; }
@@ -17,6 +19,7 @@ warn() { printf 'WARN %s\n' "$*"; }
 component() {
   local name=$1; shift
   printf '\n== %s\n' "$name"
+  if ! module_enabled "$name"; then printf 'INFO skipped on this machine (config/machine.json)\n'; return 0; fi
   if "$@"; then ok "$name checks passed"; else warn "$name needs attention"; failed+=("$name"); fi
 }
 
@@ -57,7 +60,7 @@ desktop_entries_check() {
   ((invalid == 0))
 }
 
-printf 'Configuration: %s\n' "$config_file"
+printf 'Configuration: %s (%s, role %s)\n' "$config_file" "$machine_json" "$(machine_role)"
 command -v omarchy >/dev/null 2>&1 && ok "Omarchy command is available" || { warn "Omarchy command is missing"; failed+=(Omarchy); }
 
 component Packages "$repo_dir/scripts/packages.sh" check
@@ -69,6 +72,7 @@ component Handbrake "$repo_dir/components/handbrake/handbrake.sh" check
 component Keyboard "$repo_dir/components/keyboard/keyboard.sh" check
 component "Keyboard wake" "$repo_dir/components/keyboard-wake/keyboard-wake.sh" check
 component "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" check
+component "Games disk sharing" "$repo_dir/components/nas/nas.sh" check
 component "Elgato Prompter" "$repo_dir/components/prompter/prompter.sh" check
 component "Hyprland and Steam" hyprland_check
 component "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" check

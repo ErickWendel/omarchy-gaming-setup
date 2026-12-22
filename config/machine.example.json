@@ -1,0 +1,32 @@
+{
+  "_comment": "Copy to config/machine.json on each machine (git ignores it). role: server (the desktop with the games disk) or client (the laptop). skip: setup.sh module names this machine does not run.",
+  "role": "server",
+  "skip": [],
+  "gpu": {
+    "vendor": "NVIDIA"
+  },
+  "nas": {
+    "server": "erickwendel-pcgamer.local",
+    "client": "erickwendel-msi-vectora16.local",
+    "lan": "192.168.0.0/24",
+    "root": "/wdblack_4TB",
+    "shares": [
+      "SteamLibrary",
+      "Games",
+      "Emulation"
+    ],
+    "cache_gb": 200,
+    "local_prefixes": true,
+    "local_tools": [
+      "SteamLinuxRuntime_sniper",
+      "SteamLinuxRuntime_soldier",
+      "SteamLinuxRuntime_4",
+      "SteamLinuxRuntime"
+    ],
+    "netdata_stream_key": ""
+  },
+  "nfsmw": {
+    "_comment": "Pinnacle of View's DLSS host window: the game window's size on this machine (WxH).",
+    "dlss_host_size": "3416x1386"
+  }
+}

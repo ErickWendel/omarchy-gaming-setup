@@ -1,0 +1,8 @@
+[Unit]
+Description=Allow the laptop's current address to mount the games disk
+After=nfs-server.service avahi-daemon.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarchy-nas-allow

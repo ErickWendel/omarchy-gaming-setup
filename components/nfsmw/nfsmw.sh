@@ -13,6 +13,8 @@ config_file="$repo_dir/config/machine.env"
 [[ -f $config_file ]] || config_file="$repo_dir/config/machine.example.env"
 # shellcheck source=../../config/machine.example.env
 source "$config_file"
+# shellcheck source=../../scripts/lib/machine.sh
+source "$repo_dir/scripts/lib/machine.sh"
 action=${1:-check}
 steam_root=${NFSMW_STEAM_ROOT:-$HOME/.local/share/Steam}
 game_dir=${NFSMW_GAME_DIR:-$GAMES_DIR/Need For Speed Most Wanted Remaster Edition}
@@ -27,6 +29,10 @@ compiler=${NFSMW_D3DCOMPILER:-$HOME/.cache/winetricks/d3dcompiler_47/d3dcompiler
 compiler_sha=${NFSMW_D3DCOMPILER_SHA:-2ad0d4987fc4624566b190e747c9d95038443956ed816abfd1e2d389b5ec0851}
 bin_dir=${NFSMW_BIN_DIR:-$HOME/.local/bin}
 wheel_files=(nfsmw-wheel-wrapper nfsmw-wheel-bridge)
+# This machine's DLSS host window size (WxH), which the wrapper sets before
+# each launch; the game folder may be shared with a machine with another screen.
+wrapper_conf=${NFSMW_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-gaming-setup/nfsmw.conf}
+dlss_host_size=$(machine_get nfsmw.dlss_host_size "")
 launch_options="$bin_dir/nfsmw-wheel-wrapper %command%"
 dlls=(dinput8 d3d9 d3dcompiler_47)
 overrides_key='Software\\Wine\\DllOverrides'
@@ -148,6 +154,10 @@ install_wheel() {
     install -m755 -- "$component_dir/$f" "$bin_dir/$f" || return 1
   done
   say "Wheel wrapper and bridge installed to $bin_dir"
+  if [[ -n $dlss_host_size ]]; then
+    mkdir -p -- "${wrapper_conf%/*}" && printf 'DLSS_HOST_SIZE=%s\n' "$dlss_host_size" >"$wrapper_conf" || return 1
+    say "DLSS host window for this machine: $dlss_host_size"
+  fi
 }
 
 ffb_tune() {
@@ -303,12 +313,16 @@ sys.exit(not any(e.get("exe") == sys.argv[2] for e in d["shortcuts"].values()))'
     || fail "no Steam shortcut for speed.exe"
   python3 -I -c 'import sys, vdf
 d = vdf.binary_load(open(sys.argv[1], "rb"))
-sys.exit(not any(e.get("exe") == sys.argv[2] and e.get("LaunchOptions") == sys.argv[3] for e in d["shortcuts"].values()))' \
+sys.exit(not any(e.get("exe") == sys.argv[2] and str(e.get("LaunchOptions", "")).endswith(sys.argv[3]) for e in d["shortcuts"].values()))' \
     "$(shortcuts_file)" "\"$game_dir/speed.exe\"" "$launch_options" 2>/dev/null && ok "launch option runs the wheel wrapper" \
-    || fail "shortcut launch option is not: $launch_options"
+    || fail "shortcut launch option does not end with: $launch_options"
   for f in "${wheel_files[@]}"; do
     cmp -s -- "$component_dir/$f" "$bin_dir/$f" || fail "$bin_dir/$f missing or out of date"
   done
+  if [[ -n $dlss_host_size ]]; then
+    grep -qx "DLSS_HOST_SIZE=$dlss_host_size" "$wrapper_conf" 2>/dev/null && ok "DLSS host window set per machine ($dlss_host_size)" \
+      || fail "$wrapper_conf does not set DLSS_HOST_SIZE=$dlss_host_size"
+  fi
   grep -q "\"$(appid)\"" "$steam_root/config/config.vdf" 2>/dev/null && ok "compatibility tool mapped" \
     || fail "no CompatToolMapping for $(appid)"
   pfx=$(prefix)

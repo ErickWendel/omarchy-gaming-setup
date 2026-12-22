@@ -1,0 +1,41 @@
+{
+  "_comment": "Laptop copy of config/machine.json: it mounts the desktop's games disk and skips the desktop-only hardware. netdata_stream_key comes from the desktop: components/nas/nas.sh stream-key.",
+  "role": "client",
+  "skip": [
+    "OpenRGB",
+    "Delta",
+    "G29 wheel",
+    "Handbrake",
+    "Keyboard",
+    "Keyboard wake",
+    "Steam guest account",
+    "Storage"
+  ],
+  "gpu": {
+    "vendor": "NVIDIA"
+  },
+  "nas": {
+    "server": "erickwendel-pcgamer.local",
+    "client": "erickwendel-msi-vectora16.local",
+    "lan": "192.168.0.0/24",
+    "root": "/wdblack_4TB",
+    "shares": [
+      "SteamLibrary",
+      "Games",
+      "Emulation"
+    ],
+    "cache_gb": 200,
+    "local_prefixes": true,
+    "local_tools": [
+      "SteamLinuxRuntime_sniper",
+      "SteamLinuxRuntime_soldier",
+      "SteamLinuxRuntime_4",
+      "SteamLinuxRuntime"
+    ],
+    "netdata_stream_key": ""
+  },
+  "nfsmw": {
+    "_comment": "Pinnacle of View's DLSS host window: the game window's size on this machine (WxH).",
+    "dlss_host_size": "2048x1280"
+  }
+}

@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Laptop side: fill the local cache (FS-Cache) with a game before playing it,
+# so its first launch reads from the SSD instead of the network.
+#
+# Over Wi-Fi the share gives about 37 MB/s, the link's own limit, and a cold
+# Cyberpunk launch read 1.4 GB before its window (137 s); once cached, the
+# same launch read 6 MB and reached the title screen in about 41 s. Reading
+# the files once is enough: the mounts use fsc, so whatever is read lands in
+# /var/cache/fscache.
+#
+#   omarchy-nas-warm <appid | name | folder> [--max-gb N]
+#
+# Smallest files first (configs, indexes, executables), then the big
+# archives, at idle CPU and I/O priority. Stops at --max-gb (default: what
+# fits in the cache beside what is there, keeping 10% free). Rerunning is
+# cheap: cached files come back at SSD speed.
+set -uo pipefail
+
+conf=${OMARCHY_NAS_CONF:-/etc/omarchy-nas.conf}
+[[ -r $conf ]] && source "$conf" # NAS_ROOT
+root=${NAS_ROOT:-/wdblack_4TB}
+library=${OMARCHY_NAS_LIBRARY:-$root/SteamLibrary/steamapps}
+cache_dir=${OMARCHY_NAS_CACHE_DIR:-/var/cache/fscache}
+
+die() { echo "omarchy-nas-warm: $*" >&2; exit 1; }
+[[ $# -ge 1 ]] || die "usage: omarchy-nas-warm <appid | name | folder> [--max-gb N]"
+target=$1; shift
+max_gb=""
+while (($#)); do
+  case $1 in
+    --max-gb) max_gb=${2:?--max-gb needs a number}; shift 2 ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+
+field() { sed -n "s/^[[:space:]]*\"$2\"[[:space:]]*\"\(.*\)\"/\1/p" "$1" | head -1; }
+
+resolve() {
+  local t=$1 acf
+  if [[ -d $t ]]; then echo "$t"; return; fi
+  if [[ $t =~ ^[0-9]+$ && -f $library/appmanifest_$t.acf ]]; then
+    echo "$library/common/$(field "$library/appmanifest_$t.acf" installdir)"; return
+  fi
+  for acf in "$library"/appmanifest_*.acf; do
+    if [[ $(field "$acf" name) == *"$t"* ]] || [[ $(field "$acf" name | tr '[:upper:]' '[:lower:]') == *"${t,,}"* ]]; then
+      echo "$library/common/$(field "$acf" installdir)"; return
+    fi
+  done
+  [[ -d $root/Games/$t ]] && { echo "$root/Games/$t"; return; }
+  return 1
+}
+
+dir=$(resolve "$target") || die "no game matches '$target' (an app id, part of its name or a folder)"
+[[ -d $dir ]] || die "$dir is not a folder"
+
+if [[ -z $max_gb ]]; then
+  read -r total avail < <(df -B1G --output=size,avail "$cache_dir" 2>/dev/null | tail -1)
+  max_gb=$(( ${avail:-0} - ${total:-0} / 10 ))
+  ((max_gb > 0)) || die "the cache in $cache_dir is full; pass --max-gb to warm anyway"
+fi
+budget=$((max_gb * 1024 * 1024 * 1024))
+
+echo "Warming $dir into the local cache (up to $max_gb GB)"
+start=$(date +%s) done_bytes=0 files=0
+while IFS= read -r -d '' line; do
+  size=${line%% *} path=${line#* }
+  ((done_bytes + size > budget)) && { echo "Stopped at the $max_gb GB limit"; break; }
+  nice -n 19 ionice -c 3 cat -- "$path" >/dev/null 2>&1 || continue
+  done_bytes=$((done_bytes + size)) files=$((files + 1))
+  if ((files % 200 == 0)); then
+    printf '  %d files, %d MB\n' "$files" $((done_bytes / 1048576))
+  fi
+done < <(find "$dir" -type f -printf '%s %p\0' | sort -z -n)
+secs=$(( $(date +%s) - start ))
+printf 'Warmed %d files, %d MB in %d s\n' "$files" $((done_bytes / 1048576)) "$secs"

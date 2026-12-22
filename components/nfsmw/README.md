@@ -211,3 +211,13 @@ the one tuned in NFSU2. The pack's own streaks (Streak Stretch 10, Intensity
 values (Stretch 0.63, Intensity 0.08, Bloom Intensity 0.4, sky excluded)
 fixed it (user-verified 2026-10-24). Further tuning is in the ReShade menu
 (Home); the preset saves itself.
+
+## Two machines, one game folder
+
+With the games share the laptop runs this same folder. Pinnacle of View's
+DLSS host window (`[DLSS5Host]` in `host64/ReShade.ini`) must be the size of
+the game window, or the picture shows twice, stacked: 3416x1386 on the
+desktop, 2048x1280 on the laptop (2560x1600 at scale 1.25). Set
+`nfsmw.dlss_host_size` in each machine's `config/machine.json`; `nfsmw.sh
+install` writes it to `~/.config/omarchy-gaming-setup/nfsmw.conf`, and the
+wheel wrapper puts it in the ini before every launch.

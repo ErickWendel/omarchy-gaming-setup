@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# The desktop's Steam setup for the shared games, carried to the laptop
+# through the share itself, so games installed on the desktop show up on the
+# laptop without anyone running a command.
+#
+#   omarchy-nas-steam export   desktop: write the setup into the share
+#   omarchy-nas-steam pull     laptop: apply it when it changed (timer)
+#   omarchy-nas-steam apply    laptop: apply it now (Steam must be closed)
+#   omarchy-nas-steam launchers  write app-launcher entries for non-Steam games
+#
+# The export ($NAS_ROOT/SteamLibrary/.omarchy-nas/steam) holds: the shared
+# library's game list, the per-game Proton choice, launch options, non-Steam
+# shortcuts and their artwork, and the custom Proton builds. pull does nothing
+# when the desktop is off or the export has not changed since the last apply;
+# while a game runs it waits for the next round. Steam rewrites its files on
+# exit, so pull closes Steam (no game running), applies, and starts it again.
+# GPU model names in launch options become the vendor (nas gpu.vendor), and
+# games played from the share get the free-space cache preload.
+set -euo pipefail
+work=
+trap '[[ -n $work ]] && rm -rf -- "$work"' EXIT
+
+conf=${OMARCHY_NAS_CONF:-/etc/omarchy-nas.conf}
+[[ -r $conf ]] && source "$conf" # NAS_ROOT, NAS_SERVER
+root=${NAS_ROOT:-/wdblack_4TB}
+steam=${STEAM_ROOT:-$HOME/.local/share/Steam}
+library=${OMARCHY_NAS_STEAM_LIBRARY:-$root/SteamLibrary}
+bundle=${OMARCHY_NAS_STEAM_BUNDLE:-$library/.omarchy-nas/steam}
+state=${OMARCHY_NAS_STEAM_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-nas/steam-applied}
+apps_dir=${OMARCHY_NAS_APPS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}}
+vendor=${OMARCHY_NAS_GPU_VENDOR:-${NAS_GPU_VENDOR:-NVIDIA}}
+server=${NAS_SERVER:-}
+steam_running() { pgrep -x "${OMARCHY_NAS_STEAM_PROCESS:-steam}" >/dev/null; }
+game_running() { pgrep -f "${OMARCHY_NAS_GAME_PATTERN:-SteamLaunch AppId=[0-9]}" >/dev/null; }
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'omarchy-nas-steam: %s\n' "$*" >&2; exit 1; }
+
+steam_user() {
+  local users
+  mapfile -t users < <(find "$steam/userdata" -mindepth 1 -maxdepth 1 -type d -name '[1-9]*' -printf '%f\n' 2>/dev/null)
+  if [[ -n ${STEAM_USER_ID:-} ]]; then say "$STEAM_USER_ID"
+  elif ((${#users[@]} == 1)); then say "${users[0]}"
+  else die "found ${#users[@]} Steam users in $steam/userdata; set STEAM_USER_ID"; fi
+}
+
+# One line per Proton build; a build is copied again only when its line changes.
+build_lines() {
+  local dir
+  for dir in "$1"/*/; do
+    [[ -d $dir ]] || continue
+    dir=${dir%/}
+    printf '%s\t%s\n' "${dir##*/}" "$(find "$dir" -maxdepth 1 -printf '%f %s %T@\n' | sort | sha256sum | cut -c1-16)"
+  done
+}
+
+# Steam writes a launcher entry (applications/<Name>.desktop running
+# steam://rungameid/<id>) and steam_icon_<id>.png icons only on the machine
+# that installed the game, so the desktop's are carried over for the laptop.
+stage_launchers() {
+  local out=$1 id f rel
+  mkdir -p -- "$out/applications" "$out/icons"
+  while read -r id; do
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    for f in "$apps_dir"/applications/*.desktop; do
+      [[ -f $f ]] && grep -qE "^Exec=.*steam://rungameid/$id([^0-9]|$)" "$f" && cp --preserve=timestamps -- "$f" "$out/applications/"
+    done
+    while IFS= read -r -d '' f; do
+      rel=${f#"$apps_dir/icons/"}
+      mkdir -p -- "$out/icons/${rel%/*}" && cp --preserve=timestamps -- "$f" "$out/icons/$rel"
+    done < <(find "$apps_dir/icons" -name "steam_icon_$id.png" -print0 2>/dev/null)
+  done < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["library_apps"]))' "$2")
+}
+
+# Adds the desktop's launcher entries the laptop lacks, never replaces one the
+# laptop made itself, and removes the ones it added once the desktop drops them.
+apply_launchers() {
+  local dir=$bundle/launchers f name ours=$state/launchers.txt
+  [[ -d $dir/applications ]] || return 0
+  mkdir -p -- "$apps_dir/applications"
+  touch -- "$ours"
+  : >"$ours.new"
+  for f in "$dir"/applications/*.desktop; do
+    [[ -f $f ]] || continue
+    name=${f##*/}
+    if [[ -e $apps_dir/applications/$name ]] && ! grep -qxF -- "$name" "$ours"; then continue; fi
+    cp --preserve=timestamps -- "$f" "$apps_dir/applications/$name"
+    printf '%s\n' "$name" >>"$ours.new"
+  done
+  [[ -d $dir/icons ]] && rsync -rt "$dir/icons/" "$apps_dir/icons/"
+  while IFS= read -r name; do
+    [[ $name == *.desktop && $name != */* ]] || continue
+    grep -qxF -- "$name" "$ours.new" || rm -f -- "$apps_dir/applications/$name"
+  done <"$ours"
+  mv -f -- "$ours.new" "$ours"
+  command -v update-desktop-database >/dev/null && update-desktop-database -q "$apps_dir/applications" 2>/dev/null || true
+  say "app launcher: $(wc -l <"$ours") entries from the desktop"
+}
+
+# A launcher entry per non-Steam shortcut (steam-shortcut-<appid>.desktop,
+# run through Steam so its Proton, launch options and Steam Input apply),
+# with the shortcut's artwork as the icon. Entries for shortcuts that are gone
+# are removed; a shortcut that already has an entry of its own (same name) or
+# is a bare .exe gets none.
+shortcut_launchers() {
+  local user
+  user=${1:-$(steam_user)}
+  [[ -f $steam/userdata/$user/config/shortcuts.vdf ]] || return 0
+  mkdir -p -- "$apps_dir/applications"
+  python3 - "$steam/userdata/$user/config" "$apps_dir/applications" <<'PY'
+import glob, os, sys, vdf
+config, apps = sys.argv[1:]
+grid = os.path.join(config, "grid")
+try:
+    shortcuts = vdf.binary_load(open(os.path.join(config, "shortcuts.vdf"), "rb"))["shortcuts"].values()
+except (OSError, KeyError, SyntaxError, ValueError):
+    shortcuts = []
+def field(s, name):
+    return s.get(name) or s.get(name.lower()) or ""
+others = set()
+for f in glob.glob(os.path.join(apps, "*.desktop")):
+    if os.path.basename(f).startswith("steam-shortcut-"):
+        continue
+    try:
+        others |= {l[5:].strip() for l in open(f, errors="replace") if l.startswith("Name=")}
+    except OSError:
+        pass
+def icon(appid, s):
+    own = field(s, "icon")
+    found = [own] if own.endswith(".png") else []
+    found += sorted(glob.glob(os.path.join(grid, f"{appid}_icon.png")))
+    found += [own] if own else []
+    found += sorted(glob.glob(os.path.join(grid, f"{appid}_icon.*")) + glob.glob(os.path.join(grid, f"{appid}p.*")))
+    return next((f for f in found if os.path.isfile(f)), "")
+def clean(text):
+    return " ".join(str(text).split())
+wanted = {}
+for s in shortcuts:
+    name = clean(field(s, "AppName"))
+    if not name or name.lower().endswith(".exe") or name in others or s.get("IsHidden"):
+        continue
+    appid = int(s.get("appid", 0)) & 0xFFFFFFFF
+    if not appid:
+        continue
+    game = (appid << 32) | 0x02000000
+    lines = ["[Desktop Entry]", "Type=Application", f"Name={name}", "Comment=Play this game on Steam",
+             f"Exec=steam steam://rungameid/{game}", "Terminal=false", "Categories=Game;"]
+    if icon(appid, s):
+        lines.append(f"Icon={icon(appid, s)}")
+    wanted[f"steam-shortcut-{appid}.desktop"] = "\n".join(lines) + "\n"
+for name, text in wanted.items():
+    target = os.path.join(apps, name)
+    try:
+        if open(target).read() == text:
+            continue
+    except OSError:
+        pass
+    with open(target + ".new", "w") as f:
+        f.write(text)
+    os.replace(target + ".new", target)
+for f in glob.glob(os.path.join(apps, "steam-shortcut-*.desktop")):
+    if os.path.basename(f) not in wanted:
+        os.remove(f)
+print(f"app launcher: {len(wanted)} non-Steam games")
+PY
+}
+
+export_setup() {
+  local user tmp
+  user=$(steam_user)
+  [[ -d $library/steamapps ]] || die "$library/steamapps not found"
+  mkdir -p -- "$bundle/compatibilitytools.d" "$bundle/grid"
+  tmp=$(mktemp -d)
+  work=$tmp
+  python3 - "$steam" "$user" "$library" >"$tmp/steam.json" <<'PY'
+import json, os, sys, vdf
+steam, user, library = sys.argv[1:]
+lf = vdf.load(open(os.path.join(steam, "steamapps", "libraryfolders.vdf")))["libraryfolders"]
+src = next((v for v in lf.values() if v.get("path") == library), {})
+cfg = vdf.load(open(os.path.join(steam, "config", "config.vdf")))["InstallConfigStore"]["Software"]["Valve"]["Steam"]
+lc = vdf.load(open(os.path.join(steam, "userdata", user, "config", "localconfig.vdf")))
+apps = lc["UserLocalConfigStore"]["Software"]["Valve"]["Steam"].get("apps", {})
+# The installed games are the manifests on the share; the "apps" list in
+# libraryfolders.vdf is a cache Steam often leaves stale.
+installed = {}
+for name in os.listdir(os.path.join(library, "steamapps")):
+    if name.startswith("appmanifest_") and name.endswith(".acf"):
+        try:
+            st = vdf.load(open(os.path.join(library, "steamapps", name), errors="replace"))["AppState"]
+            installed[str(st["appid"])] = str(st.get("SizeOnDisk", "0"))
+        except (OSError, KeyError, SyntaxError, ValueError):
+            pass
+json.dump({
+    "user": user,
+    "library": library,
+    "contentid": src.get("contentid", "0"),
+    "library_apps": installed or dict(src.get("apps", {})),
+    "compat": {k: dict(v) for k, v in cfg.get("CompatToolMapping", {}).items()},
+    "launch": {k: v["LaunchOptions"] for k, v in apps.items() if isinstance(v, dict) and v.get("LaunchOptions")},
+}, sys.stdout, indent=1, sort_keys=True)
+PY
+  cp -- "$steam/userdata/$user/config/shortcuts.vdf" "$tmp/shortcuts.vdf" 2>/dev/null || : >"$tmp/shortcuts.vdf"
+  rsync -a --delete-after "$steam/compatibilitytools.d/" "$bundle/compatibilitytools.d/"
+  rsync -a --delete-after "$steam/userdata/$user/config/grid/" "$bundle/grid/" 2>/dev/null || true
+  shortcut_launchers "$user"
+  stage_launchers "$tmp/launchers" "$tmp/steam.json"
+  mkdir -p -- "$bundle/launchers"
+  rsync -a --delete-after "$tmp/launchers/" "$bundle/launchers/"
+  build_lines "$steam/compatibilitytools.d" >"$tmp/builds.txt"
+  (cd "$bundle/grid" && find . -type f -printf '%p %s %T@\n' | sort) >"$tmp/grid.txt"
+  (cd "$bundle/launchers" && find . -type f -printf '%p %s %T@\n' | sort) >>"$tmp/grid.txt"
+  cat "$tmp/steam.json" "$tmp/shortcuts.vdf" "$tmp/builds.txt" "$tmp/grid.txt" | sha256sum | cut -c1-32 >"$tmp/stamp"
+  if cmp -s "$tmp/stamp" "$bundle/stamp"; then
+    say "Steam setup unchanged"
+    rm -rf -- "$tmp"
+    return 0
+  fi
+  local f
+  for f in steam.json shortcuts.vdf builds.txt; do
+    cp -- "$tmp/$f" "$bundle/.$f.new" && mv -f -- "$bundle/.$f.new" "$bundle/$f"
+  done
+  cp -- "$tmp/stamp" "$bundle/.stamp.new" && mv -f -- "$bundle/.stamp.new" "$bundle/stamp" # last: marks the set complete
+  rm -rf -- "$tmp"
+  say "Steam setup exported to $bundle ($(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d["library_apps"]), "games,", len(d["launch"]), "launch options")' "$bundle/steam.json"))"
+}
+
+apply_setup() {
+  [[ -s $bundle/stamp ]] || die "no Steam setup in $bundle yet (run export on the desktop)"
+  steam_running && die "close Steam first: it rewrites its files on exit"
+  local user stamp
+  stamp=$(cat "$bundle/stamp")
+  user=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["user"])' "$bundle/steam.json")
+  [[ -d $steam/userdata/$user/config ]] || die "Steam here has not signed in as $user yet"
+  mkdir -p -- "$state" "$steam/compatibilitytools.d" "$steam/userdata/$user/config/grid"
+
+  # Proton builds: only the ones whose listing changed (they are large).
+  local name line
+  while IFS=$'\t' read -r name line; do
+    [[ -n $name ]] || continue
+    grep -qxF "$name"$'\t'"$line" "$state/builds.txt" 2>/dev/null && [[ -d $steam/compatibilitytools.d/$name ]] && continue
+    say "Proton build: $name"
+    rsync -a --delete-after "$bundle/compatibilitytools.d/$name/" "$steam/compatibilitytools.d/$name/"
+  done <"$bundle/builds.txt"
+  rsync -a "$bundle/grid/" "$steam/userdata/$user/config/grid/"
+
+  python3 - "$steam" "$user" "$bundle" "$vendor" "$state" <<'PY'
+import json, os, re, shutil, sys, vdf
+steam, user, bundle, vendor, state = sys.argv[1:]
+d = json.load(open(os.path.join(bundle, "steam.json")))
+library = d["library"]
+gpu_model = re.compile(r'((?:DXVK|VKD3D)_FILTER_DEVICE_NAME=)"[^"]*"')
+# Games played from the share get the free-space cache (statfs-cache.c, built
+# by nas.sh): Wine asks NFS for free space hundreds of times a second.
+SHIM = '$HOME/.local/lib/omarchy-nas/libstatfs-cache.so'
+PRELOAD = f'LD_PRELOAD="$LD_PRELOAD:{SHIM}" '
+def portable(opts):
+    return gpu_model.sub(lambda m: f'{m.group(1)}"{vendor}"', opts)
+def with_shim(opts):
+    opts = opts or "%command%"
+    if "libstatfs-cache" in opts:
+        return opts
+    if "%command%" not in opts:
+        opts += " %command%"
+    return PRELOAD + opts
+def path(*p):
+    return os.path.join(steam, *p)
+def save(target, data, binary=False):
+    if os.path.exists(target):
+        shutil.copy2(target, target + ".before-omarchy-nas")
+    tmp = target + ".omarchy-nas-new"
+    if binary:
+        vdf.binary_dump(data, open(tmp, "wb"))
+    else:
+        vdf.dump(data, open(tmp, "w"), pretty=True)
+    os.replace(tmp, target)
+def load(target, binary=False):
+    try:
+        if os.path.getsize(target):
+            return vdf.binary_load(open(target, "rb")) if binary else vdf.load(open(target))
+    except OSError:
+        pass
+    return None
+prev_path = os.path.join(state, "applied.json")
+try:
+    prev = json.load(open(prev_path))
+except (OSError, ValueError):
+    prev = {}
+
+# 1. The shared library as a library folder, with the desktop's game list.
+lf_path = path("steamapps", "libraryfolders.vdf")
+lf = load(lf_path) or {"libraryfolders": {}}
+folders = lf["libraryfolders"]
+entry = next((v for v in folders.values() if v.get("path") == library), None)
+before = set(entry.get("apps", {})) if entry else set()
+if entry is None:
+    key = str(max([int(k) for k in folders if k.isdigit()] + [-1]) + 1)
+    entry = folders[key] = {"path": library, "label": "", "contentid": d.get("contentid", "0"),
+                            "totalsize": "0", "update_clean_bytes_tally": "0",
+                            "time_last_update_verified": "0"}
+entry["apps"] = dict(d["library_apps"])
+new_games = sorted(set(d["library_apps"]) - before)
+gone_games = sorted(before - set(d["library_apps"]))
+save(lf_path, lf)
+
+# 2. Per-game Proton choice.
+cfg_path = path("config", "config.vdf")
+cfg = load(cfg_path) or {"InstallConfigStore": {"Software": {"Valve": {"Steam": {}}}}}
+steam_cfg = cfg["InstallConfigStore"]["Software"]["Valve"]["Steam"]
+mapping = steam_cfg.setdefault("CompatToolMapping", {})
+for app, tool in d["compat"].items():
+    mapping[app] = tool
+save(cfg_path, cfg)
+
+# 3. Launch options: the desktop's, plus the preload for every shared game.
+lc_path = path("userdata", user, "config", "localconfig.vdf")
+lc = load(lc_path) or {"UserLocalConfigStore": {"Software": {"Valve": {"Steam": {}}}}}
+apps = lc["UserLocalConfigStore"]["Software"]["Valve"]["Steam"].setdefault("apps", {})
+shared = set(d["library_apps"])
+for app in set(d["launch"]) | shared:
+    opts = d["launch"].get(app, "")
+    if app in shared:
+        opts = with_shim(opts)
+    if opts:
+        apps.setdefault(app, {})["LaunchOptions"] = portable(opts)
+save(lc_path, lc)
+
+# 4. Shortcuts: the desktop's, plus any made on the laptop. One the desktop
+# removed is removed here too.
+sc_path = path("userdata", user, "config", "shortcuts.vdf")
+desk = load(os.path.join(bundle, "shortcuts.vdf"), binary=True) or {"shortcuts": {}}
+ours = list(desk["shortcuts"].values())
+root = os.path.dirname(library)
+for s in ours:
+    key = "LaunchOptions" if "LaunchOptions" in s else "launchoptions"
+    if s.get(key):
+        s[key] = portable(s[key])
+    if root in str(s.get("Exe") or s.get("exe") or ""):
+        s[key] = with_shim(s.get(key, ""))
+known = {s.get("appid") for s in ours}
+was_desktop = set(prev.get("desktop_shortcuts", []))
+local = load(sc_path, binary=True) or {"shortcuts": {}}
+kept = [s for s in local["shortcuts"].values()
+        if s.get("appid") not in known and s.get("appid") not in was_desktop]
+save(sc_path, {"shortcuts": {str(i): s for i, s in enumerate(ours + kept)}}, binary=True)
+
+json.dump({"desktop_shortcuts": sorted(known - {None}), "new_games": new_games}, open(prev_path, "w"))
+print(f"library: {len(d['library_apps'])} games ({len(new_games)} new, {len(gone_games)} removed); "
+      f"launch options: {len(set(d['launch']) | shared)}; shortcuts: {len(ours)} from the desktop, {len(kept)} kept")
+PY
+  apply_launchers
+  shortcut_launchers "$user"
+  cp -- "$bundle/builds.txt" "$state/builds.txt"
+  printf '%s\n' "$stamp" >"$state/stamp"
+}
+
+game_names() {
+  python3 - "$library/steamapps" "$state/applied.json" <<'PY'
+import json, os, re, sys
+apps, applied = sys.argv[1:]
+names = []
+for app in json.load(open(applied)).get("new_games", []):
+    try:
+        m = re.search(r'"name"\s+"([^"]*)"', open(os.path.join(apps, f"appmanifest_{app}.acf")).read())
+        names.append(m.group(1) if m else app)
+    except OSError:
+        names.append(app)
+print(", ".join(names))
+PY
+}
+
+# Outside this process's cgroup, so Steam outlives a timer's oneshot service.
+start_steam() {
+  systemd-run --user --collect --quiet --unit="steam-omarchy-nas-$$" steam -silent >/dev/null 2>&1 \
+    || setsid -f steam -silent >/dev/null 2>&1
+}
+
+# The share is IPv4-only (the firewall allows the IPv4 LAN), and .local names
+# resolve to IPv6 first, where a connect hangs until the timeout.
+server_reachable() {
+  local addr
+  addr=$(getent ahostsv4 "${server%.}" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  [[ -n $addr ]] && timeout 3 bash -c "exec 3<>/dev/tcp/$addr/2049" 2>/dev/null
+}
+
+pull() {
+  local force=${1:-} was_running=0 i new
+  if [[ -n $server ]] && ! server_reachable; then
+    say "$server is not reachable; nothing to pull"
+    return 0
+  fi
+  [[ -s $bundle/stamp ]] || { say "no Steam setup exported yet"; return 0; }
+  if [[ $force != --force ]] && cmp -s "$bundle/stamp" "$state/stamp"; then
+    say "Steam setup up to date"
+    return 0
+  fi
+  if game_running; then
+    say "a game is running; the desktop's Steam setup waits for the next round"
+    return 0
+  fi
+  if steam_running; then
+    was_running=1
+    say "Closing Steam to add the desktop's changes"
+    steam -shutdown >/dev/null 2>&1 &
+    for ((i = 0; i < 60; i++)); do steam_running || break; sleep 1; done
+    steam_running && { say "Steam did not close; trying next round"; return 0; }
+  fi
+  local rc=0
+  # Its own process: set -e does not hold inside a function run under ||.
+  bash "${BASH_SOURCE[0]}" apply || rc=$?
+  ((was_running)) && start_steam
+  ((rc == 0)) || return "$rc"
+  new=$(game_names 2>/dev/null || true)
+  if [[ -n $new ]] && command -v notify-send >/dev/null; then
+    notify-send -a "Games share" "New games from the desktop" "$new" >/dev/null 2>&1 || true
+  fi
+}
+
+case ${1:-} in
+  export) export_setup ;;
+  apply) apply_setup ;;
+  launchers) shortcut_launchers ;;
+  pull) pull "${2:-}" ;;
+  *) die "usage: omarchy-nas-steam export|pull [--force]|apply|launchers" ;;
+esac

@@ -355,6 +355,10 @@ def main(argv=None):
 
     home = Path.home()
     mount, read_only = resolve_mount(args.uuid, args.findmnt)
+    # The laptop has no games disk of its own: the desktop's shares mount at
+    # the same path over NFS (components/nas), so the expected path is enough.
+    if mount is None and args.expected_mount and os.path.isdir(os.path.join(args.expected_mount, "Emulation")):
+        mount, read_only = args.expected_mount, False
     places = {"home": str(home), "icons": args.icons_dir}
     if mount is not None:
         places["emulation"] = os.path.join(mount, "Emulation")
