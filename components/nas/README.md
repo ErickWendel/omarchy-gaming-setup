@@ -6,8 +6,8 @@ The laptop (MSI Vector A16, RTX 5080) plays the desktop's games straight off
 
 | Role | Machine | What `nas.sh install` sets up |
 | --- | --- | --- |
-| `server` | desktop (`erickwendel-pcgamer`) | NFSv4-only server; each share (`SteamLibrary`, `Games`, `Emulation`) is its own export (they are separate btrfs subvolumes); `omarchy-nas-allow.timer` points the exports at the laptop's current IPv4, looked up over mDNS; `omarchy-nas-sleep-guard` blocks suspend/hibernate while the laptop holds a live NFS lease; ufw opens TCP 2049 (NFS) and 19999 (Netdata) to `nas.lan`; Netdata accepts the laptop's stream |
-| `client` | laptop (`erickwendel-msi-vectora16`) | Automounts each share at the same path (`/wdblack_4TB/...`), so the desktop's Steam shortcuts, launchers and configs work unchanged; `hard` mounts (a Wi-Fi drop pauses the game instead of corrupting files), IPv4 only; FS-Cache (`cachefilesd`, AUR) on a fixed `nas.cache_gb` ext4 image keeps what was read on the laptop's SSD; Netdata streams to the desktop |
+| `server` | desktop (`erickwendel-pcgamer`) | NFS server (v3 for the games, v4.1 for the laptop's lease), mountd on a fixed port (20048); each share (`SteamLibrary`, `Games`, `Emulation`) is its own export (they are separate btrfs subvolumes); `omarchy-nas-allow.timer` points the exports at the laptop's current IPv4, looked up over mDNS; `omarchy-nas-sleep-guard` blocks suspend/hibernate while the laptop holds a live NFS lease; ufw opens TCP 2049 (NFS), 20048 (mountd) and 19999 (Netdata) to `nas.lan`; Netdata accepts the laptop's stream |
+| `client` | laptop (`erickwendel-msi-vectora16`) | Automounts each share at the same path (`/wdblack_4TB/...`), so the desktop's Steam shortcuts, launchers and configs work unchanged; NFSv3 with attributes cached for an hour (see [below](#nfsv3-and-the-metadata-prewarm)); `hard` mounts (a Wi-Fi drop pauses the game instead of corrupting files), IPv4 only; a small read-only v4.1 mount at `/run/omarchy-nas/lease` holds the lease the desktop's sleep guard looks for; `omarchy-nas-prewarm.service` prewarms each game's file metadata as it starts; FS-Cache (`cachefilesd`, AUR) on a fixed `nas.cache_gb` ext4 image keeps what was read on the laptop's SSD; Netdata streams to the desktop |
 
 Both get the **Games share** bar widget (`erickwendel.games-share`): click for
 details (who is connected, speed, sleep block, cache use, Wi-Fi link),
@@ -35,8 +35,10 @@ game's prefix (`steamapps/compatdata/<appid>`) runs from
 `~/.local/share/omarchy-nas/compatdata/` on the laptop, bind-mounted over the
 shared path by `omarchy-nas-prefixes.service` (four copies at a time, the
 first time only); that step now takes 5 s. `omarchy-nas-prefixes-sync.timer`
-uploads changed files every minute, also while a game runs, and pulls
-prefixes the desktop changed while no game of theirs runs on the laptop
+uploads changed files every minute, but not while a game runs (the uploads
+would share the Wi-Fi link with the game's reads; the first pass after it
+exits catches up), and pulls prefixes the desktop changed while no game of
+theirs runs on the laptop
 (Wine rewrites `pfx/user.reg` on every run, so one stat per game tells).
 Copies are `rsync --update` without `--delete`. The shader cache gets a local
 directory seeded once from the share and never syncs back (it is per GPU).
@@ -56,10 +58,10 @@ desktop and how long loading took; each finished load is appended to
 Once the prefix was local, MK1 still hung for minutes before its window. The
 share was answering metadata questions, not sending data:
 
-- About 160 attribute checks (GETATTR) a second. The mounts now use
-  `nocto,acregmin=60,acregmax=600,acdirmin=60,acdirmax=600`, so attributes
-  stay cached for a minute or more, which cut them to 2 per 10 s. Game files
-  rarely change and only one machine plays at a time, so that is safe here.
+- About 160 attribute checks (GETATTR) a second. The mounts use `nocto`
+  and cache attributes (an hour since NFSv3, see below), which cut them to
+  2 per 10 s. Game files rarely change and only one machine plays at a time,
+  so that is safe here.
 - About 240 free-space queries (STATFS) a second. Wine asks for free space on
   almost every file operation, and NFS has no client cache for it.
   `statfs-cache.c` (built by `nas.sh install` into
@@ -111,6 +113,73 @@ took 2 s. MK1 (163 GB) does not fit whole beside other games; pass
 The slow-storage warning that blocked MK1's online play is gone. The
 benchmark holds MK1's 60 FPS cap on Ultra with the 5080 at about 47% load and
 100 W of 175 W, so the fans stay quiet.
+
+## NFSv3 and the metadata prewarm
+
+Measured on 2026-12-22, both machines on Wi-Fi (about 50 MB/s at best, about
+4 ms a round trip), with `omarchy-nas-bench`.
+
+**What was slow.** Data was not the problem: FS-Cache served a 342 MB file
+in 0.15 s on the second read (9.8 s the first time). The problem was round
+trips per file:
+
+- **Extended attributes.** Wine reads `user.DOSATTRIB` and
+  `user.WINEREPARSE` on every file it looks up. NFS 4.2 sends each read to
+  the desktop, and the kernel never caches a "no such attribute" answer:
+  190,136 GETXATTR in 40 minutes, about 350 a second while Forza Horizon 5
+  showed a black screen. It took about 9 minutes to reach its menu.
+- **OPEN and CLOSE.** NFSv4 sends both for every file opened, uncached. On
+  NFS 4.1, opening 3,000 of FH5's files took 27 s cold and 21 s even with
+  every attribute already cached.
+
+NFSv3 has neither: no extended attributes (Wine's reads fail at once on the
+laptop, and Wine falls back as on any filesystem without them) and no open
+state. With attributes and permissions cached, opening a file sends nothing:
+
+| FH5, open and close 3,000 files, caches dropped as after a boot | Time | NFS requests |
+|---|---|---|
+| NFS 4.1 | 27 s | 9,093 |
+| NFS 4.1, after the prewarm | 21 s | 6,023 (OPEN, CLOSE) |
+| NFSv3 | 27 s | 7,634 (LOOKUP, ACCESS) |
+| NFSv3, after the prewarm | **0.03 s** | **0** |
+| NFSv3, after the prewarm, reading 64 KB of each (FS-Cache) | 1.3 s | 0 |
+| Same files in the page cache | 0.13 s | 0 |
+
+**The prewarm.** `omarchy-nas-prewarm.service` watches for game launches
+(Steam games and non-Steam shortcuts both start as `SteamLaunch AppId=...`).
+For a game on the share, it lists every folder (names and attributes come
+with the listing) and checks read access on every file, 64 at a time, as the
+user who plays: the kernel caches permission checks per user. No file data
+is read. FH5's 22,140 files and 3,013 folders take 20 to 40 s, in parallel
+with Steam's own launch steps. Files the game reads come from the desktop
+once and then from FS-Cache, so nothing is downloaded that the game does not
+ask for. `omarchy-nas-prewarm <folder>` runs it by hand.
+
+**Staleness.** Attributes are trusted for an hour (`actimeo=3600`, `nocto`).
+Before prewarming a Steam game, the service reads its build id through the
+lease mount, which caches for seconds. If Steam updated the game on the
+desktop since the last launch, it drops the cached attributes first. The
+prefix sync has its own NFSv3 view of `compatdata`, cached for 3 s, so a save
+made on the desktop is seen on its next pass.
+
+**The lease mount.** NFSv3 keeps no lease, and the desktop's sleep guard
+counts NFSv4 leases. A read-only v4.1 mount at `/run/omarchy-nas/lease` comes
+up with the shares and holds one.
+
+Cyberpunk 2077 on NFSv3 (2026-12-22), time from the launch command:
+
+| Launch | Read from the desktop | Ready ("press to continue") |
+|---|---|---|
+| First ever on v3, Steam closed first | 1.5 GB | about 90 s (Steam itself took the first 55 s) |
+| After a boot (caches dropped), Steam open | 7 MB, 776 requests (3.3 s summed) | about 40 s |
+
+`omarchy-nas-bench` measures all of this:
+
+```bash
+omarchy-nas-bench launch 1091500 120 --cold --shots /tmp/cp   # start a game, watch it, screenshot every 5 s
+omarchy-nas-bench replay /wdblack_4TB/SteamLibrary/steamapps/common/ForzaHorizon5 --files 3000 --bytes 0 --cold
+omarchy-nas-bench watch 240                                   # while a game loads
+```
 
 ## Decisions (2026-12-20)
 
