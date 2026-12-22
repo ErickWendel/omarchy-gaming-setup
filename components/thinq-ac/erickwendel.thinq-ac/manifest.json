@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "erickwendel.thinq-ac",
+  "name": "LG air conditioner",
+  "version": "1.0.0",
+  "author": "erickwendel",
+  "description": "Controls an LG ThinQ air conditioner through LG's ThinQ Connect API",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "LG air conditioner",
+    "description": "Power, temperature, mode and fan for an LG ThinQ air conditioner",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
