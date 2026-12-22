@@ -9,8 +9,9 @@ A game's loader opens thousands of files one after another, and over the
 share each first open costs round trips to the desktop: a LOOKUP for the
 name and an ACCESS for the permission check, ~4 ms each on Wi-Fi. This walks
 the folder with many requests in flight instead: listing every directory
-(names and attributes come back with the listing) and checking read access
-on every file, so the kernel holds both answers. With the mounts' hour-long
+(names and attributes come back with the listing) and opening and closing
+every file, which fills the kernel's permission cache, so it holds both
+answers. With the mounts' hour-long
 attribute cache (actimeo=3600) and nocto, the game's own opens then go to
 the desktop zero times. File contents are not read: the files a game reads
 come once from the desktop and after that from FS-Cache on the SSD.
@@ -64,9 +65,11 @@ def prewarm(root: str, workers: int = 64) -> str:
         return subdirs
 
     def check(path: str) -> None:
+        # Open and close, not access(): the kernel sends every access() to
+        # the server (so server-side permission changes count), while an
+        # open uses the cached answer, and NFSv3 has no OPEN/CLOSE requests.
         try:
-            os.stat(path)
-            os.access(path, os.R_OK)
+            os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY))
         except OSError:
             pass
 
@@ -146,13 +149,17 @@ def drop_attributes() -> None:
 
 
 def tick(root: str, state: dict, seen: set, run, drop=drop_attributes, now=time.time) -> list:
-    """One pass of --watch: prewarm newly started games; returns log lines."""
+    """One pass of --watch: prewarm newly started games; returns log lines.
+
+    A game counts as started when its app id shows up with no process of it
+    running a second ago: one launch can start several SteamLaunch processes.
+    """
     log, current = [], set()
     for pid, appid, folder in launches(root):
-        current.add(pid)
-        if pid in seen:
+        if appid in current or appid in seen:
+            current.add(appid)
             continue
-        seen.add(pid)
+        current.add(appid)
         game = state.setdefault(appid, {})
         build = buildid(appid)
         if build and game.get("build") and build != game["build"]:
@@ -166,7 +173,8 @@ def tick(root: str, state: dict, seen: set, run, drop=drop_attributes, now=time.
         # a boot or a cache drop nothing is skipped.
         log.append(run(folder))
         game["at"] = now()
-    seen &= current
+    seen.clear()
+    seen.update(current)  # app ids running now; one that stops can start again
     return log
 
 

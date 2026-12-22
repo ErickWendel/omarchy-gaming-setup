@@ -70,9 +70,21 @@ class PrewarmTests(unittest.TestCase):
         run = lambda folder: runs.append(folder) or "ok"
         self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", f"{self.root}/Games/G/g.exe")
         self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1000)
-        os.rename(self.dir / "proc/10", self.dir / "proc/20")  # game quit, started again at once
+        os.rename(self.dir / "proc/10", self.dir / "gone")  # game quit
         self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1001)
+        os.rename(self.dir / "gone", self.dir / "proc/20")  # and started again
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1002)
         self.assertEqual(len(runs), 2)
+
+    def test_one_launch_with_several_processes_is_prewarmed_once(self):
+        runs, state, seen = [], {}, set()
+        run = lambda folder: runs.append(folder) or "ok"
+        exe = f"{self.root}/Games/G/g.exe"
+        self.process(10, "reaper", "SteamLaunch", "AppId=1", "--", exe)
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1000)
+        self.process(11, "steam-launch-wrapper", "SteamLaunch", "AppId=1", "--", exe)  # same launch
+        self.m.tick(self.root, state, seen, run, drop=lambda: None, now=lambda: 1001)
+        self.assertEqual(len(runs), 1)
 
     def test_new_build_drops_cached_attributes_first(self):
         exe = f"{self.root}/SteamLibrary/steamapps/common/G/g.exe"
@@ -83,9 +95,11 @@ class PrewarmTests(unittest.TestCase):
         self.process(10, "reaper", "SteamLaunch", "AppId=7", "--", exe)
         self.m.tick(self.root, state, seen, run, drop=drop, now=lambda: 1000)
         self.assertEqual(events, ["prewarm"])  # first sighting: nothing to compare with
-        os.rename(self.dir / "proc/10", self.dir / "proc/20")
-        self.manifest(7, 101)  # Steam updated the game on the desktop
+        os.rename(self.dir / "proc/10", self.dir / "gone")  # game quit
         self.m.tick(self.root, state, seen, run, drop=drop, now=lambda: 1001)
+        self.manifest(7, 101)  # Steam updated the game on the desktop
+        os.rename(self.dir / "gone", self.dir / "proc/20")
+        self.m.tick(self.root, state, seen, run, drop=drop, now=lambda: 1002)
         self.assertEqual(events, ["prewarm", "drop", "prewarm"])
         self.assertEqual(state["7"]["build"], "101")
 
