@@ -685,7 +685,7 @@ case "$role:$action" in
     say "$key"
     ;;
   server:dry-run)
-    say "Install nfs-utils and netdata; export ${nas_shares[*]} under $nas_root to $nas_client (NFSv4 only)"
+    say "Install nfs-utils and netdata; export ${nas_shares[*]} under $nas_root to $nas_client (NFSv3 for games, mountd on 20048)"
     say "Open TCP 2049, 20048 and 19999 to $nas_lan in ufw; block sleep while the laptop has a share mounted"
     say "Netdata: local only (no Cloud), accepts the laptop's stream"
     say "Export the Steam setup (games, Proton choices, launch options, shortcuts) into the share every 5 min"
