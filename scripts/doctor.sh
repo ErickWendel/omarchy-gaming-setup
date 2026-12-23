@@ -42,11 +42,6 @@ hyprland_check() {
   else
     warn "Steam: resolution wrapper missing or outdated: $wrapper"; status=1
   fi
-  if [[ -f $HOME/.config/autostart/steam.desktop ]]; then
-    ok "Steam: starts at login"
-  else
-    warn "Steam: enable Settings > Interface > Run Steam when my computer starts"; status=1
-  fi
   return "$status"
 }
 
@@ -75,6 +70,7 @@ component "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" 
 component "Games disk sharing" "$repo_dir/components/nas/nas.sh" check
 component "Elgato Prompter" "$repo_dir/components/prompter/prompter.sh" check
 component "Hyprland and Steam" hyprland_check
+component "Login apps" "$repo_dir/components/login-apps/login-apps.sh" check
 component "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" check
 component "Session restore" "$repo_dir/components/last-session/last-session.sh" check
 component "Stream Dock" "$repo_dir/components/stream-dock/stream-dock.sh" check

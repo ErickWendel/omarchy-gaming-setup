@@ -6,7 +6,8 @@
 # teleprompter app shown on it, comes from Flathub for this user: the AUR build
 # (2.0.3) fails to load against Arch's Qt 6.12, and the Flatpak brings its own Qt.
 # The erickwendel.prompter bar widget turns the Prompter's screen off and on
-# through omarchy-prompter-screen, which disables its Hyprland output.
+# through omarchy-prompter-screen, which disables its Hyprland output;
+# prompter.lua keeps it off at login until then.
 # install uses sudo (through omarchy-pkg-aur-add); check and dry-run change nothing.
 set -uo pipefail
 
@@ -29,7 +30,12 @@ helper_dst=${PROMPTER_HELPER_DST:-$HOME/.local/bin/omarchy-prompter-screen}
 plugin_id=erickwendel.prompter
 plugin_src="$component_dir/$plugin_id"
 plugin_dst=${PROMPTER_PLUGIN_DST:-$HOME/.config/omarchy/plugins/$plugin_id}
-monitors_cmd=${PROMPTER_MONITORS:-hyprctl monitors}
+hypr_dir=${PROMPTER_HYPR_DIR:-$HOME/.config/hypr}
+hyprctl_cmd=${PROMPTER_HYPRCTL:-hyprctl}
+rule_src="$component_dir/prompter.lua"
+rule_dst="$hypr_dir/prompter.lua"
+rule_require='require("hypr.prompter")'
+monitors_cmd=${PROMPTER_MONITORS:-hyprctl monitors all}
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR prompter: %s\n' "$*" >&2; exit 1; }
@@ -42,6 +48,7 @@ plugin_enabled() {
   "$omarchy_cmd" plugin list --json 2>/dev/null |
     jq -e --arg id "$plugin_id" 'any(.[]; .id == $id and .enabled)' >/dev/null
 }
+has_rule() { same "$rule_src" "$rule_dst" && grep -Fxq "$rule_require" "$hypr_dir/hyprland.lua" 2>/dev/null; }
 has_app() { "$flatpak_cmd" info --user "$flatpak_app" >/dev/null 2>&1; }
 is_monitor() { $monitors_cmd 2>/dev/null | grep -q 'Elgato Prom'; }
 
@@ -72,6 +79,23 @@ install_component() {
     install -Dm755 "$helper_src" "$helper_dst" || die "cannot install $helper_dst"
     say "Installed $helper_dst"
   fi
+  if has_rule; then
+    say "Prompter screen already set to start off"
+  else
+    local errors
+    [[ -f $hypr_dir/hyprland.lua ]] || die "missing Hyprland config: $hypr_dir/hyprland.lua"
+    install -Dm644 "$rule_src" "$rule_dst" || die "cannot install $rule_dst"
+    if ! grep -Fxq "$rule_require" "$hypr_dir/hyprland.lua"; then
+      printf '\n-- Elgato Prompter screen off at login, managed by omarchy-gaming-setup.\n-- Keep it after hypr.displays.\n%s\n' "$rule_require" >>"$hypr_dir/hyprland.lua" ||
+        die "cannot edit $hypr_dir/hyprland.lua"
+    fi
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
+      "$hyprctl_cmd" reload >/dev/null
+      errors=$("$hyprctl_cmd" configerrors)
+      [[ -z $errors ]] || die "Hyprland config errors: $errors"
+    fi
+    say "The Prompter's screen starts off ($rule_dst)"
+  fi
   if same_dir "$plugin_src" "$plugin_dst"; then
     say "Prompter bar widget already installed"
   else
@@ -100,6 +124,7 @@ check_component() {
   "$systemctl_cmd" is-enabled --quiet "$service" && ok "$service enabled" || fail "$service not enabled"
   has_app && ok "QPrompt installed ($flatpak_app)" || fail "QPrompt not installed ($flatpak_app)"
   same "$helper_src" "$helper_dst" && ok "omarchy-prompter-screen installed" || fail "omarchy-prompter-screen missing or outdated: $helper_dst"
+  has_rule && ok "screen starts off at login" || fail "screen-off rule missing or outdated: $rule_dst"
   same_dir "$plugin_src" "$plugin_dst" && ok "bar widget installed" || fail "bar widget missing or outdated: $plugin_dst"
   plugin_enabled && ok "bar widget enabled" || fail "bar widget $plugin_id not enabled"
   if plugged_in; then
@@ -118,6 +143,7 @@ case $action in
     say "Install missing AUR packages: ${aur_packages[*]} (evdi kernel module through DKMS)"
     say "Enable and start $service"
     say "Install QPrompt from Flathub for this user: $flatpak_app"
+    say "Install $rule_dst and require it from hyprland.lua, so the screen starts off"
     say "Install $helper_dst and the $plugin_id bar widget in $plugin_dst, and put it on the bar"
     ;;
   *) die "unknown action '$action' (install|check|dry-run)" ;;

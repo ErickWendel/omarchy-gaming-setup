@@ -51,9 +51,10 @@ and services are installed.
   and have Steam Input disabled. The launcher forces `QT_QPA_PLATFORM=xcb`.
 - `PCSX2.ini` uses the Vulkan renderer and the managed hotkeys from
   `components/pcsx2/configure_pcsx2_ini.py`.
-- Steam starts once at login, from its own `~/.config/autostart/steam.desktop`;
-  the duplicate `steam -silent` Hyprland launch was removed
-  (`components/steam/install.sh`).
+- Steam and Sunshine do not start at login on the desktop since 2026-12-23
+  (`login` in `config/machine.json`, `components/login-apps`), and the
+  Prompter's screen starts off (`components/prompter/prompter.lua`). Checked
+  with config reloads; a reboot check is still needed.
 - Pre-activation copies of the replaced Delta and Steam helper files are under
   `~/.local/state/omarchy-gaming-setup/backups/manual-activation-20261011/`.
 

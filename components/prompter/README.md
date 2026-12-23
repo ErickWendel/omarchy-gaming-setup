@@ -49,8 +49,11 @@ omarchy-prompter-screen off
 omarchy-prompter-screen on
 ```
 
-The output comes back on by itself at the next login, or when Hyprland reloads
-its config.
+The screen starts off at every login. `prompter.lua`, installed in
+`~/.config/hypr` and required last from `hyprland.lua`, disables the output; it
+has to come after `displays.lua` and the monitor panel's saved positions, which
+would turn it back on. A Hyprland config reload also turns the screen off, even
+while it is in use.
 
 ```bash
 components/prompter/prompter.sh install  # sudo
