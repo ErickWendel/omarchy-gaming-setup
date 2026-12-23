@@ -113,14 +113,18 @@ OMARCHY_YARG_PREWARM="$test_root/prewarm" OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CO
 for _ in $(seq 50); do [[ -s $test_root/prewarmed ]] && break; sleep 0.1; done
 [[ $(cat "$test_root/prewarmed" 2>/dev/null) == "$songs"$'\n'"$test_root/more songs" ]] || fail "song folders not prewarmed: $(cat "$test_root/prewarmed" 2>/dev/null)"
 
-# GPU: NVIDIA render offload when an NVIDIA GPU sits beside another one.
+# GPU: NVIDIA render offload when another GPU drives a connected screen.
 printf '#!/usr/bin/env bash\necho "${__NV_PRIME_RENDER_OFFLOAD:-} ${__EGL_VENDOR_LIBRARY_FILENAMES:-}" >"%s"\n' "$test_root/ran" >"$install_dir/YARG"
-gpu() { mkdir -p "$OMARCHY_YARG_DRM/card$1/device" "$OMARCHY_YARG_DRM/card$1-eDP-1"; echo "$2" >"$OMARCHY_YARG_DRM/card$1/device/vendor"; }
+gpu() { # card vendor [connected output]
+  mkdir -p "$OMARCHY_YARG_DRM/card$1/device" "$OMARCHY_YARG_DRM/card$1-DP-$1"; echo "$2" >"$OMARCHY_YARG_DRM/card$1/device/vendor"
+  echo "${3:-disconnected}" >"$OMARCHY_YARG_DRM/card$1-DP-$1/status"; }
 run_gpu() { OMARCHY_YARG_NVIDIA_EGL=/nv.json OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher" "$@"; }
-gpu 1 0x10de
+gpu 1 0x10de connected
 run_gpu; [[ $(cat "$test_root/ran") == " " ]] || fail "offload on a machine with only an NVIDIA GPU"
-gpu 2 0x1002
-run_gpu; [[ $(cat "$test_root/ran") == "1 /nv.json" ]] || fail "no NVIDIA offload beside the Radeon: $(cat "$test_root/ran")"
+gpu 0 0x8086   # the desktop: an Intel iGPU with no screen
+run_gpu; [[ $(cat "$test_root/ran") == " " ]] || fail "offload while the NVIDIA GPU drives the screens"
+gpu 2 0x1002 connected   # the laptop: the Radeon drives the panel
+run_gpu; [[ $(cat "$test_root/ran") == "1 /nv.json" ]] || fail "no NVIDIA offload with the screen on the Radeon: $(cat "$test_root/ran")"
 OMARCHY_YARG_GPU=default run_gpu; [[ $(cat "$test_root/ran") == " " ]] || fail "OMARCHY_YARG_GPU=default still offloads"
 rm -rf -- "$OMARCHY_YARG_DRM"
 OMARCHY_YARG_GPU=nvidia run_gpu; [[ $(cat "$test_root/ran") == "1 /nv.json" ]] || fail "OMARCHY_YARG_GPU=nvidia did not offload"

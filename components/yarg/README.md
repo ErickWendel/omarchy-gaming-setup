@@ -79,11 +79,12 @@ launcher adds `-monitor N` for the largest monitor (the ultrawide), or for
 
 On the laptop (RTX 5080 beside a Radeon 610M), YARG's OpenGL goes through
 EGL, which picks the GPU driving the screen: YARG ran on the Radeon. When an
-NVIDIA GPU sits beside another GPU, the launcher turns on NVIDIA's render
-offload (`__NV_PRIME_RENDER_OFFLOAD=1`, NVIDIA's EGL vendor file,
+NVIDIA GPU is present and another GPU drives a connected screen, the
+launcher turns on NVIDIA's render offload (`__NV_PRIME_RENDER_OFFLOAD=1`, NVIDIA's EGL vendor file,
 `__GLX_VENDOR_LIBRARY_NAME=nvidia`, `__VK_LAYER_NV_optimus=NVIDIA_only`).
 YARG's `Player.log` then shows "Renderer: NVIDIA GeForce RTX 5080 Laptop
-GPU" (2026-12-22). The desktop has one GPU, so nothing changes there.
+GPU" (2026-12-22). The desktop's monitors are on its RTX 5070 (its Intel
+iGPU drives none), so nothing changes there.
 `OMARCHY_YARG_GPU=nvidia` forces the offload, `=default` turns it off.
 
 ## Guitar (CRKD)

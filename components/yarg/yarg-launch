@@ -326,24 +326,30 @@ if shim=$(open_shim_dir) && [[ -n $shim ]]; then
   export PATH="$shim:$PATH"
 fi
 
-# GPU. On a laptop with an NVIDIA GPU beside another one (the MSI's RTX 5080
-# and Radeon 610M), YARG's OpenGL goes through EGL, which picks the GPU that
-# drives the screen: the Radeon. NVIDIA's render offload puts YARG on the
-# NVIDIA GPU instead (Player.log: "Renderer: NVIDIA GeForce RTX 5080 Laptop
-# GPU", 2026-12-22). OMARCHY_YARG_GPU=nvidia forces it, =default leaves the
-# choice to the system; the desktop has one GPU, so auto changes nothing.
-nvidia_beside_another_gpu() {
-  local card vendor vendors=()
+# GPU. On the laptop the Radeon 610M drives the screen and the RTX 5080 sits
+# beside it. YARG's OpenGL goes through EGL, which picks the GPU driving the
+# screen: the Radeon. NVIDIA's render offload puts YARG on the NVIDIA GPU
+# instead (Player.log: "Renderer: NVIDIA GeForce RTX 5080 Laptop GPU",
+# 2026-12-22). Only when another GPU drives a connected screen: the desktop's
+# monitors are on its RTX 5070 (its Intel iGPU drives none), and YARG already
+# renders there. OMARCHY_YARG_GPU=nvidia forces the offload, =default never.
+screen_on_another_gpu() {
+  local card nvidia=0 other_screen=0 out
   for card in "${OMARCHY_YARG_DRM:-/sys/class/drm}"/card*; do
     [[ $card =~ /card[0-9]+$ && -r $card/device/vendor ]] || continue
-    vendor=$(<"$card/device/vendor")
-    [[ " ${vendors[*]} " == *" $vendor "* ]] || vendors+=("$vendor")
+    if [[ $(<"$card/device/vendor") == 0x10de ]]; then
+      nvidia=1
+    else
+      for out in "$card"-*/status; do
+        [[ -r $out && $(<"$out") == connected ]] && other_screen=1
+      done
+    fi
   done
-  [[ " ${vendors[*]} " == *" 0x10de "* ]] && ((${#vendors[@]} > 1))
+  ((nvidia && other_screen))
 }
 case ${OMARCHY_YARG_GPU:-auto} in
   nvidia) offload=1 ;;
-  auto) nvidia_beside_another_gpu && offload=1 || offload=0 ;;
+  auto) screen_on_another_gpu && offload=1 || offload=0 ;;
   *) offload=0 ;;
 esac
 if ((offload)); then
