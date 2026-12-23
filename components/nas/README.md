@@ -195,6 +195,48 @@ title screen. About 20 s of it is the game's own intros and logos:
 | After a boot (caches dropped) | 46,866, nearly all the prewarm's one cold pass (22 s beside the game) | about 50 s |
 | Played before, still cached | 407 (6 ACCESS); the prewarm took 0.5 s | about 45 s |
 
+More games, 2026-12-22 (with the Wi-Fi at 160 MHz). "After a boot" drops the
+laptop's page cache first; FS-Cache on the SSD stays, as it does across a
+reboot.
+
+| Game | Launch | Ready | Read from the desktop |
+|---|---|---|---|
+| Cyberpunk 2077 | after a boot, from the share | "press to continue" at ~40 s | 0 MB, 785 requests (3.1 s summed) |
+| Cyberpunk 2077 | after a boot, same build from the laptop's SSD (bound over the share path) | "press to continue" at ~40 s | none |
+| Mortal Kombat 1 | first on v3 | title at 100-128 s | 1.7 GB |
+| Mortal Kombat 1 | next launches | title at ~80 s | 1.2, 1.07, 0.46, 0.39 GB |
+| NFS Underground 2 (shortcut) | after a boot | "Press Enter Key" at 10-15 s | 0 MB |
+| God of War II (PCSX2) | after a boot | first prompt at 15-20 s | 88 MB |
+| YARG, ~75k songs (510k files and folders) | first scan | menu at ~6 min | 22 GB |
+| YARG | rescan, before the song prewarm | menu at ~7.9 min | 132 MB, 255k requests |
+| YARG | rescan after a boot, with the song prewarm | menu at ~55 s | 184 MB |
+| YARG | rescan, cached | menu at ~9 s | 0 MB, 7 requests |
+
+Cyberpunk loads as fast from the share as from the SSD, at the 5 s
+resolution of the screenshots. Mortal Kombat 1 picks different fighters and
+stages at each start, so each launch streams some assets for the first time.
+A trace of two launches in a row (the `nfs:nfs_initiate_read` tracepoint) had
+no page read twice: FS-Cache served everything already read.
+
+**YARG.** YARG checks its song cache one file at a time. Over Wi-Fi that is
+~7 ms a file, and after the 22 GB first scan the kernel had dropped 190k of
+the 510k cached entries. Two changes:
+
+- The YARG launcher (`components/yarg/yarg-launch`) runs
+  `omarchy-nas-prewarm` on the song folders as YARG starts, when it is
+  installed (laptop only). It runs from the launcher rather than the
+  service: the songs are outside YARG's folder, and the shortcut's command
+  line names `~/.local/bin/omarchy-yarg`, not the share. In the slow rescan
+  above, YARG finished 22 s after a prewarm began.
+- `install` sets `vm.vfs_cache_pressure = 10`
+  (`/etc/sysctl.d/90-omarchy-nas.conf`), so the kernel drops file data
+  before file metadata. Dropped data comes back from FS-Cache on the SSD;
+  dropped metadata costs a round trip each.
+
+**Steam's runtimes.** A launch's command line names
+`SteamLinuxRuntime_sniper` and Proton before the game. The prewarm skips
+Steam's own tool folders, so it walks the game's folder.
+
 **Wi-Fi at 160 MHz.** The laptop's MediaTek card linked at 80 MHz (1.2
 Gbit/s) on the same router channel where the desktop links at 160 MHz (2.4
 Gbit/s). Its radio supports 160 MHz; the country table in its firmware
