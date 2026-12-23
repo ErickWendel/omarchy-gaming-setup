@@ -43,6 +43,25 @@ python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["SongFo
 [[ -f $shared/settings.json && -f $shared/profiles/bindings.json ]] || fail "owner settings not published"
 [[ ! -e $shared/scores ]] || fail "scores were published"
 
+# Owner on another machine (the laptop): takes the shared files newer than
+# its own at start; keeps its own when they are newer and publishes them.
+lap_cfg="$test_root/laptop/release"
+mkdir -p "$lap_cfg/profiles"
+echo '{"SongFolders": []}' >"$lap_cfg/settings.json"
+echo '[]' >"$lap_cfg/profiles/bindings.json"
+touch -d '2 days ago' "$lap_cfg/settings.json" "$lap_cfg/profiles/bindings.json"
+OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$lap_cfg "$launcher"
+grep -q '"bind": 1' "$lap_cfg/profiles/bindings.json" || fail "owner did not take newer shared bindings"
+python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["VSync"]' "$lap_cfg/settings.json" || fail "owner did not take newer shared settings"
+echo '{"bind": 2}' >"$lap_cfg/profiles/bindings.json"    # changed on the laptop: newest
+OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$lap_cfg "$launcher"
+grep -q '"bind": 2' "$lap_cfg/profiles/bindings.json" || fail "older shared bindings overwrote the laptop's newer ones"
+grep -q '"bind": 2' "$shared/profiles/bindings.json" || fail "laptop's newer bindings not published"
+touch -d '3 days ago' "$owner_cfg/profiles/bindings.json"   # the desktop's copy is now the older one
+OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher"
+grep -q '"bind": 2' "$owner_cfg/profiles/bindings.json" || fail "desktop did not take the laptop's newer bindings"
+grep -q '"bind": 2' "$shared/profiles/bindings.json" || fail "desktop's older bindings overwrote the shared ones"
+
 # Second owner run does not duplicate the song folder.
 OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher"
 python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["SongFolders"]==[sys.argv[2]]' \

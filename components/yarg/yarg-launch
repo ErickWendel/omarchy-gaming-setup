@@ -5,11 +5,15 @@ set -euo pipefail
 # with the shared song library and the owner's settings.
 #
 # YARG keeps everything in ~/.config/unity3d/YARC/YARG/<release|nightly>, per
-# user. The
-# owner of this launcher (whose home it is installed in) publishes settings
-# and profiles to the games disk at each start and exit; the Steam guest,
-# which sees nothing of the owner's home, takes them at each start. Scores,
-# replays and the song cache stay per user.
+# user. The owner of this launcher (whose home it is installed in) shares
+# settings, profiles and bindings through the games disk with their other
+# machines, newest file wins: each start takes the shared files that are newer
+# than its own, and each start and exit publishes its own that are newer than
+# the shared ones. The desktop and the laptop (which reads the games disk over
+# the NAS) are both the owner, so a change made on either reaches the other.
+# The Steam guest, which sees nothing of the owner's home, takes them at each
+# start and never publishes. Scores, replays and the song cache stay per
+# machine and user.
 
 yarc_dir=${OMARCHY_YARG_DIR:-/wdblack_4TB/Games/YARC}
 # The song library (the same folders as game-playlists.py's LIBRARY). Each
@@ -98,25 +102,37 @@ config_for() { # yarg binary
 winpath() { printf 'Z:%s\n' "${1//\//\\}"; }
 
 # Copies only; never deletes, so a wrong path cannot cost anything.
-copy_settings() { # from to
-  local item
-  mkdir -p -- "$2" || return 1
+copy_settings() { # from to [rsync options]
+  local item from=$1 to=$2
+  shift 2
+  mkdir -p -- "$to" || return 1
   for item in "${shared_items[@]}"; do
-    [[ -e $1/$item ]] || continue
-    rsync -rt --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r -- "$1/$item" "$2/" || return 1
+    [[ -e $from/$item ]] || continue
+    rsync -rt --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$@" -- "$from/$item" "$to/" || return 1
   done
 }
 
+is_owner() { [[ $(id -un) == "$launcher_owner" ]]; }
+
+# The owner copies with --update both ways: only files newer than the other
+# side's, so the machine that changed a file last wins and an older copy
+# never overwrites it. The shared copy is the Linux build's (song folders as
+# Linux paths); the Windows build keeps its own in its Wine prefix (Z:\
+# paths), so it neither takes nor publishes.
 publish_settings() {
-  [[ $(id -un) == "$launcher_owner" && -d $yarc_dir ]] || return 0
-  copy_settings "$config_dir" "$shared_settings" ||
+  is_owner && [[ $platform == linux && -d $yarc_dir ]] || return 0
+  copy_settings "$config_dir" "$shared_settings" --update ||
     echo "omarchy-yarg: could not share settings in $shared_settings" >&2
 }
 
 take_shared_settings() {
-  [[ -n $launcher_owner && $(id -un) != "$launcher_owner" && -f $shared_settings/settings.json ]] || return 0
-  copy_settings "$shared_settings" "$config_dir" ||
-    echo "omarchy-yarg: could not copy shared settings from $shared_settings" >&2
+  [[ -n $launcher_owner && -f $shared_settings/settings.json ]] || return 0
+  if is_owner; then
+    [[ $platform == linux ]] || return 0
+    copy_settings "$shared_settings" "$config_dir" --update
+  else
+    copy_settings "$shared_settings" "$config_dir"
+  fi || echo "omarchy-yarg: could not copy shared settings from $shared_settings" >&2
 }
 
 # The song library is listed even before anyone opened YARG's settings.

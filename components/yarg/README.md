@@ -47,12 +47,19 @@ folder, so YARG updates through the YARC launcher need no change here.
 YARG keeps its settings per user in `~/.config/unity3d/YARC/YARG/release`.
 Like `omarchy-pcsx2`:
 
-- Your launches copy `settings.json`, `profiles` (players and controller
-  bindings) and `custom` (themes, presets) to
-  `/wdblack_4TB/Games/YARC/omarchy-shared-settings` at start and exit.
+- Your launches share `settings.json`, `profiles` (players and controller
+  bindings) and `custom` (themes, presets) through
+  `/wdblack_4TB/Games/YARC/omarchy-shared-settings`, newest file wins: each
+  start takes the shared files newer than yours, and each start and exit
+  publishes yours that are newer than the shared ones. The desktop and the
+  laptop are both you, so bindings or players changed on either reach the
+  other at its next start. Before 2026-12-22 every owner launch only
+  published, so the laptop never took the desktop's profiles (YARG loaded 0)
+  and pushed its empty ones over the shared copy. Only the Linux build
+  shares: the Windows build keeps its own copy, with `Z:\` song paths.
 - Guest launches copy them from there at start. Scores, replays and the song
-  cache stay per account.
-- Both add the song folder to `SongFolders` when it is missing, so a fresh
+  cache stay per machine and account.
+- Both add each library folder that is missing to `SongFolders`, so a fresh
   account sees the songs on its first start.
 
 The guest reads the launcher through the shared Steam view
