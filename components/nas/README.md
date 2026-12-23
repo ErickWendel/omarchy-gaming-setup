@@ -272,6 +272,28 @@ omarchy-nas-bench replay /wdblack_4TB/SteamLibrary/steamapps/common/ForzaHorizon
 omarchy-nas-bench watch 240                                   # while a game loads
 ```
 
+## Emulator saves
+
+Both machines play the same saves, straight from `/wdblack_4TB/Emulation`.
+
+- **Folders.** `components/emulators/saves.py` (part of `emulators.sh install`)
+  keeps RetroArch, Ryujinx, DuckStation, shadPS4 and Azahar saves in
+  `Emulation/saves` and links each home folder there. EmuDeck did the reverse,
+  with links that still named the Steam Deck's `/home/deck`. PCSX2, RPCS3 and
+  Vita3K write to the games disk through their own settings.
+- **First install.** The newest file wins and the replaced one is backed up in
+  `~/.local/state/omarchy-gaming-setup/backups/emulator-saves/`. Ryujinx
+  numbers its saves and keeps an index of them, so its folders are never mixed:
+  the machine that installs first provides them, and the other's are backed up.
+  Run it first on the machine with the progress to keep.
+- **Freshness.** The games' hour-long attribute cache would show the laptop an
+  old save after a session on the desktop. `Emulation/saves` and
+  `Emulation/storage` are mounts of their own on the laptop: attributes last
+  3 s, files are checked on open, no FS-Cache.
+
+Close a game on one machine before starting it on the other; nothing merges
+two sessions.
+
 ## Decisions (2026-12-20)
 
 - One machine plays at a time; both may install and update games. Nothing
