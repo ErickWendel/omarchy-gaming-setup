@@ -352,6 +352,35 @@ UNIT
   done
 }
 
+# Emulator saves change on both machines, so the games' hour-long attribute
+# cache would show the laptop yesterday's save after a session on the desktop.
+# These folders get mounts of their own over the share: attributes last 3 s,
+# files are checked on open (no nocto) and FS-Cache is off.
+live_dirs=(saves storage)
+install_live_saves() {
+  local dir path share_unit
+  share_unit=$(mount_unit_name "$nas_root/Emulation" .mount)
+  for dir in "${live_dirs[@]}"; do
+    path=$nas_root/Emulation/$dir
+    put "$unit_dir/$(mount_unit_name "$path" .mount)" 644 <<UNIT
+[Unit]
+Description=Emulator $dir from the desktop, always fresh
+BindsTo=$share_unit
+After=$share_unit
+
+[Mount]
+What=$nas_server:$path
+Where=$path
+Type=nfs
+Options=nfsvers=3,proto=tcp,port=2049,mountport=20048,mountproto=tcp,hard,timeo=50,retrans=3,noatime,actimeo=3,nosharecache,local_lock=all,_netdev
+TimeoutSec=20
+
+[Install]
+WantedBy=$share_unit
+UNIT
+  done
+}
+
 # Each shared game's Proton prefix runs from the laptop's SSD and syncs back
 # in the background; see omarchy-nas-prefixes for why and how.
 install_local_prefixes() {
@@ -668,6 +697,7 @@ EOF
   [[ -n $rootfs ]] || as_root sysctl -q --load "$sysctl_conf" || say "could not apply $sysctl_conf"
   install_local_tools
   [[ $local_prefixes == true ]] && install_local_prefixes
+  [[ " ${nas_shares[*]} " == *" Emulation "* ]] && install_live_saves
   put "$bin_dir/omarchy-nas-prewarm" 755 <"$component_dir/omarchy-nas-prewarm"
   put "$bin_dir/omarchy-nas-bench" 755 <"$component_dir/omarchy-nas-bench"
   as_root "$systemctl_cmd" daemon-reload
@@ -683,6 +713,13 @@ EOF
   for share in "${nas_shares[@]}"; do
     enable_now "$(mount_unit_name "$nas_root/$share" .automount)"
   done
+  if [[ " ${nas_shares[*]} " == *" Emulation "* ]]; then
+    local dir
+    for dir in "${live_dirs[@]}"; do
+      as_root "$systemctl_cmd" enable "$(mount_unit_name "$nas_root/Emulation/$dir" .mount)" >/dev/null 2>&1
+      as_root "$systemctl_cmd" start "$(mount_unit_name "$nas_root/Emulation/$dir" .mount)" || say "could not mount the emulator $dir yet"
+    done
+  fi
   local tool
   for tool in "${local_tools[@]}"; do
     [[ -d $tools_dir/$tool ]] || continue
@@ -728,6 +765,13 @@ check_client() {
     "$systemctl_cmd" is-enabled --quiet "$(mount_unit_name "$steam_common/$tool" .mount)" \
       && ok "local $tool bound over the shared copy" || fail "local $tool mount not enabled"
   done
+  if [[ " ${nas_shares[*]} " == *" Emulation "* ]]; then
+    local dir
+    for dir in "${live_dirs[@]}"; do
+      "$systemctl_cmd" is-enabled --quiet "$(mount_unit_name "$nas_root/Emulation/$dir" .mount)" \
+        && ok "emulator $dir read fresh from the desktop" || fail "emulator $dir mount not enabled (run install)"
+    done
+  fi
   if [[ $local_prefixes == true ]]; then
     "$systemctl_cmd" is-enabled --quiet omarchy-nas-prefixes.service \
       && "$systemctl_cmd" is-active --quiet omarchy-nas-prefixes-sync.timer \
@@ -811,6 +855,11 @@ case "$role:$action" in
     as_root rm -f -- "$unit_dir/$(mount_unit_name /run/omarchy-nas/compatdata .mount)"
     as_root rm -f -- "$bin_dir/omarchy-nas-prefixes" "$unit_dir/omarchy-nas-prefixes.service" \
       "$unit_dir/omarchy-nas-prefixes-sync.service" "$unit_dir/omarchy-nas-prefixes-sync.timer"
+    for name in "${live_dirs[@]}"; do
+      name=$(mount_unit_name "$nas_root/Emulation/$name" .mount)
+      as_root "$systemctl_cmd" disable --now "$name" 2>/dev/null
+      as_root rm -f -- "$unit_dir/$name"
+    done
     for share in "${nas_shares[@]}"; do
       name=$(mount_unit_name "$nas_root/$share" "")
       as_root "$systemctl_cmd" disable --now "$name.automount" 2>/dev/null
