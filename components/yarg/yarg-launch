@@ -12,7 +12,16 @@ set -euo pipefail
 # replays and the song cache stay per user.
 
 yarc_dir=${OMARCHY_YARG_DIR:-/wdblack_4TB/Games/YARC}
-songs_dir=${OMARCHY_YARG_SONGS:-$yarc_dir/Songs}
+# The song library (the same folders as game-playlists.py's LIBRARY). Each
+# one that exists is added to YARG's settings at every start; a missing one
+# is skipped. OMARCHY_YARG_SONGS replaces the list (colon-separated).
+games_dir=$(dirname -- "$yarc_dir")
+if [[ -n ${OMARCHY_YARG_SONGS:-} ]]; then
+  IFS=: read -r -a song_dirs <<<"$OMARCHY_YARG_SONGS"
+else
+  song_dirs=("$yarc_dir/Songs-UltimateREpack" "$games_dir/CloneHero-Drive/Songs"
+             "$games_dir/CloneHero-Drive/[CHORUS]" "$games_dir/CloneHero-Drive/[VOCAL ONLY]")
+fi
 shared_settings=${OMARCHY_YARG_SHARED_SETTINGS:-$yarc_dir/omarchy-shared-settings}
 unity_dir=${XDG_CONFIG_HOME:-$HOME/.config}/unity3d/YARC/YARG
 # Which YARC install to start: nightly (career mode; builds tagged bNNNN) or
@@ -111,28 +120,33 @@ take_shared_settings() {
 }
 
 # The song library is listed even before anyone opened YARG's settings.
+# Folders already listed keep their place; YARG's own additions stay.
 ensure_song_folder() {
-  [[ -d $songs_dir ]] || return 0
-  local folder=$songs_dir
-  [[ $platform == windows ]] && folder=$(winpath "$songs_dir")
+  local dir folders=()
+  for dir in "${song_dirs[@]}"; do
+    [[ -d $dir ]] || continue
+    if [[ $platform == windows ]]; then folders+=("$(winpath "$dir")"); else folders+=("$dir"); fi
+  done
+  ((${#folders[@]})) || return 0
   mkdir -p -- "$config_dir"
-  python3 -I - "$config_dir/settings.json" "$folder" <<'EOF' ||
+  python3 -I - "$config_dir/settings.json" "${folders[@]}" <<'EOF' ||
 import json, os, sys
-path, songs = sys.argv[1], sys.argv[2]
+path, songs = sys.argv[1], sys.argv[2:]
 try:
     with open(path) as f:
         data = json.load(f)
 except FileNotFoundError:
     data = {}
 folders = data.setdefault("SongFolders", [])
-if songs not in folders:
-    folders.append(songs)
+missing = [s for s in songs if s not in folders]
+if missing:
+    folders.extend(missing)
     tmp = path + ".omarchy-tmp"
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
 EOF
-    echo "omarchy-yarg: could not add $songs_dir to $config_dir/settings.json" >&2
+    echo "omarchy-yarg: could not add the song folders to $config_dir/settings.json" >&2
 }
 
 if [[ ${1:-} == --print-yarg ]]; then
@@ -310,6 +324,31 @@ open_shim_dir() {
 }
 if shim=$(open_shim_dir) && [[ -n $shim ]]; then
   export PATH="$shim:$PATH"
+fi
+
+# GPU. On a laptop with an NVIDIA GPU beside another one (the MSI's RTX 5080
+# and Radeon 610M), YARG's OpenGL goes through EGL, which picks the GPU that
+# drives the screen: the Radeon. NVIDIA's render offload puts YARG on the
+# NVIDIA GPU instead (Player.log: "Renderer: NVIDIA GeForce RTX 5080 Laptop
+# GPU", 2026-12-22). OMARCHY_YARG_GPU=nvidia forces it, =default leaves the
+# choice to the system; the desktop has one GPU, so auto changes nothing.
+nvidia_beside_another_gpu() {
+  local card vendor vendors=()
+  for card in "${OMARCHY_YARG_DRM:-/sys/class/drm}"/card*; do
+    [[ $card =~ /card[0-9]+$ && -r $card/device/vendor ]] || continue
+    vendor=$(<"$card/device/vendor")
+    [[ " ${vendors[*]} " == *" $vendor "* ]] || vendors+=("$vendor")
+  done
+  [[ " ${vendors[*]} " == *" 0x10de "* ]] && ((${#vendors[@]} > 1))
+}
+case ${OMARCHY_YARG_GPU:-auto} in
+  nvidia) offload=1 ;;
+  auto) nvidia_beside_another_gpu && offload=1 || offload=0 ;;
+  *) offload=0 ;;
+esac
+if ((offload)); then
+  export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only
+  export __EGL_VENDOR_LIBRARY_FILENAMES=${OMARCHY_YARG_NVIDIA_EGL:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}
 fi
 
 status=0

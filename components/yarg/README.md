@@ -1,9 +1,15 @@
 # YARG
 
 [YARG](https://yarg.in) is installed with the YARC launcher, which puts it in
-`/wdblack_4TB/Games/YARC/YARG Installs/<profile>/installation/YARG`. Songs
-live in `/wdblack_4TB/Games/YARC/Songs` (Clone Hero / Rock Band folders with
-`song.ini`, `.mid` and `.ogg`; YARG scans subfolders).
+`/wdblack_4TB/Games/YARC/YARG Installs/<profile>/installation/YARG`. The song
+library is four folders under `/wdblack_4TB/Games` (Clone Hero / Rock Band
+folders with `song.ini`, `.mid` and `.ogg`, or `.sng`; YARG scans subfolders):
+`YARC/Songs-UltimateREpack`, `CloneHero-Drive/Songs`,
+`CloneHero-Drive/[CHORUS]` and `CloneHero-Drive/[VOCAL ONLY]`, about 75,000
+songs. The launcher adds each one that exists to YARG's settings at every
+start, after any folder already listed, so a new account or machine sees the
+whole library. Before 2026-12-22 it added only `YARC/Songs`, which no longer
+exists, so the laptop's YARG had no songs and shared that empty list.
 
 ```bash
 ./components/yarg/install.sh          # Steam must be closed
@@ -69,6 +75,17 @@ launcher adds `-monitor N` for the largest monitor (the ultrawide), or for
 `OMARCHY_YARG_BACKEND=x11` to go back to XWayland. A `-force-x11`,
 `-force-wayland` or `-monitor` argument always wins.
 
+### GPU
+
+On the laptop (RTX 5080 beside a Radeon 610M), YARG's OpenGL goes through
+EGL, which picks the GPU driving the screen: YARG ran on the Radeon. When an
+NVIDIA GPU sits beside another GPU, the launcher turns on NVIDIA's render
+offload (`__NV_PRIME_RENDER_OFFLOAD=1`, NVIDIA's EGL vendor file,
+`__GLX_VENDOR_LIBRARY_NAME=nvidia`, `__VK_LAYER_NV_optimus=NVIDIA_only`).
+YARG's `Player.log` then shows "Renderer: NVIDIA GeForce RTX 5080 Laptop
+GPU" (2026-12-22). The desktop has one GPU, so nothing changes there.
+`OMARCHY_YARG_GPU=nvidia` forces the offload, `=default` turns it off.
+
 ## Guitar (CRKD)
 
 The CRKD guitar in PC mode shows up as an Xbox 360 pad
@@ -106,13 +123,15 @@ the empty one (frets show nothing on the Binds screen). Unplug the unpaired
 dongle (blinking light). Checked 2026-11-21: GH5 guitar and drum kit both
 work this way.
 
-Overrides: `OMARCHY_YARG_DIR`, `OMARCHY_YARG_SONGS`,
-`OMARCHY_YARG_SHARED_SETTINGS`, `OMARCHY_YARG_PLATFORM`, `OMARCHY_YARG_BACKEND`, `OMARCHY_YARG_MONITOR`,
+Overrides: `OMARCHY_YARG_DIR`, `OMARCHY_YARG_SONGS` (song folders,
+colon-separated), `OMARCHY_YARG_SHARED_SETTINGS`, `OMARCHY_YARG_PLATFORM`,
+`OMARCHY_YARG_BACKEND`, `OMARCHY_YARG_MONITOR`, `OMARCHY_YARG_GPU`,
 `YARG_BIN`.
 
 ## Adding songs
 
-Unpack them anywhere inside `/wdblack_4TB/Games/YARC/Songs` and use
+Unpack them anywhere inside one of the library folders (for example
+`/wdblack_4TB/Games/CloneHero-Drive/Songs`) and use
 **Refresh Song Library** in YARG's settings.
 
 ## Opening folders from YARG
