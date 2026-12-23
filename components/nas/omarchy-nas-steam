@@ -251,13 +251,18 @@ library = d["library"]
 gpu_model = re.compile(r'((?:DXVK|VKD3D)_FILTER_DEVICE_NAME=)"[^"]*"')
 # Games played from the share get the free-space cache (statfs-cache.c, built
 # by nas.sh): Wine asks NFS for free space hundreds of times a second.
+# Both word sizes, as Steam does for its overlay: the loader skips the one of
+# the other size, so 32-bit games (Need for Speed Most Wanted) get it too.
 SHIM = '$HOME/.local/lib/omarchy-nas/libstatfs-cache.so'
-PRELOAD = f'LD_PRELOAD="$LD_PRELOAD:{SHIM}" '
+SHIM32 = '$HOME/.local/lib/omarchy-nas/i386/libstatfs-cache.so'
+PRELOAD = f'LD_PRELOAD="$LD_PRELOAD:{SHIM}:{SHIM32}" '
 def portable(opts):
     return gpu_model.sub(lambda m: f'{m.group(1)}"{vendor}"', opts)
 def with_shim(opts):
     opts = opts or "%command%"
     if "libstatfs-cache" in opts:
+        if SHIM32 not in opts:  # set before the 32-bit build existed
+            opts = opts.replace(SHIM, f"{SHIM}:{SHIM32}", 1)
         return opts
     if "%command%" not in opts:
         opts += " %command%"

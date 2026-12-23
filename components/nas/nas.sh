@@ -422,15 +422,25 @@ UNIT
 
 # Wine asks for free space hundreds of times a second while a game loads, and
 # NFS cannot cache that answer; steam-sync preloads this into games played
-# from the share. See statfs-cache.c.
+# from the share. See statfs-cache.c. Built twice: a preload only loads into
+# processes of its own word size, and 32-bit games (Need for Speed Most Wanted
+# ran at 2-5 FPS with its trailer looping forever without it, ~220 FPS with
+# it) need the 32-bit one. Launch options name both, as Steam does for its
+# overlay; the loader skips the one of the other size.
 statfs_lib=${OMARCHY_NAS_STATFS_LIB:-$HOME/.local/lib/omarchy-nas/libstatfs-cache.so}
+statfs_lib32=${OMARCHY_NAS_STATFS_LIB32:-$HOME/.local/lib/omarchy-nas/i386/libstatfs-cache.so}
+build_statfs_cache() { # dest [cc flags...]
+  local dest=$1 tmp; shift
+  tmp=$(mktemp) || die "mktemp failed"
+  cc -O2 -shared -fPIC "$@" -o "$tmp" "$component_dir/statfs-cache.c" -ldl || { rm -f -- "$tmp"; return 1; }
+  mkdir -p -- "$(dirname -- "$dest")"
+  if cmp -s -- "$tmp" "$dest"; then rm -f -- "$tmp"; else install -m 755 -- "$tmp" "$dest" && rm -f -- "$tmp" && say "Built $dest"; fi
+}
 install_statfs_cache() {
   command -v cc >/dev/null || install_packages gcc
-  local tmp
-  tmp=$(mktemp) || die "mktemp failed"
-  cc -O2 -shared -fPIC -o "$tmp" "$component_dir/statfs-cache.c" -ldl || { rm -f -- "$tmp"; die "cannot build statfs-cache.c"; }
-  mkdir -p -- "$(dirname -- "$statfs_lib")"
-  if cmp -s -- "$tmp" "$statfs_lib"; then rm -f -- "$tmp"; else install -m 755 -- "$tmp" "$statfs_lib" && rm -f -- "$tmp" && say "Built $statfs_lib"; fi
+  build_statfs_cache "$statfs_lib" || die "cannot build statfs-cache.c"
+  install_packages lib32-glibc lib32-gcc-libs
+  build_statfs_cache "$statfs_lib32" -m32 || say "could not build the 32-bit free-space cache (is multilib enabled?)"
 }
 
 # The desktop exports its Steam setup into the share; the laptop pulls it when
@@ -711,6 +721,7 @@ check_client() {
     && ok "file metadata kept over file data (vfs_cache_pressure $vfs_cache_pressure)" \
     || fail "vm.vfs_cache_pressure is not $vfs_cache_pressure (run install)"
   [[ -f $statfs_lib ]] && ok "free-space cache built ($statfs_lib)" || fail "free-space cache missing (run install)"
+  [[ -f $statfs_lib32 ]] && ok "32-bit free-space cache built ($statfs_lib32)" || fail "32-bit free-space cache missing (run install)"
   check_bar_plugin
   check_steam_sync pull
   [[ $(readlink -- "$home_link") == "$nas_root" ]] && grep -q "^file://$home_link " "$bookmarks_file" 2>/dev/null \

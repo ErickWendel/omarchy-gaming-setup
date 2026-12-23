@@ -190,6 +190,25 @@ if command -v cc >/dev/null; then
   [[ $got == "$want" ]] || fail "free-space cache changed the answer ($got vs $want)"
   python3 -c 'import os,sys; [os.statvfs(sys.argv[1]) for _ in range(50)]' "$root" \
     || fail "statvfs through the cache failed"
+  # 32-bit games need a 32-bit copy; it must build and answer the same.
+  if echo 'int main(void){return 0;}' | cc -m32 -x c -o "$root/t32" - 2>/dev/null; then
+    cc -O2 -shared -fPIC -m32 -o "$root/libstatfs-cache32.so" "$nas/statfs-cache.c" -ldl || fail "statfs-cache.c does not build 32-bit"
+    file -b "$root/libstatfs-cache32.so" | grep -q 'ELF 32-bit' || fail "32-bit free-space cache is not 32-bit"
+    cat >"$root/sv32.c" <<'C'
+#define _FILE_OFFSET_BITS 64
+#include <stdio.h>
+#include <sys/statvfs.h>
+#include <sys/vfs.h>
+int main(int c, char **v) { struct statvfs a; struct statfs b;
+  if (statvfs(v[1], &a) || statfs(v[1], &b)) return 1;
+  printf("%llu %llu\n", (unsigned long long)a.f_blocks, (unsigned long long)b.f_blocks); return 0; }
+C
+    cc -m32 -o "$root/sv32" "$root/sv32.c" || fail "32-bit test program does not build"
+    [[ $(LD_PRELOAD="$root/libstatfs-cache32.so" "$root/sv32" "$root") == "$("$root/sv32" "$root")" ]] \
+      || fail "32-bit free-space cache changed the answer"
+  else
+    echo "SKIP: no 32-bit toolchain (lib32-glibc)"
+  fi
 fi
 
 # ---- warm: finds a game by id or name and reads it
@@ -219,7 +238,10 @@ vdf.dump({"InstallConfigStore": {"Software": {"Valve": {"Steam": {"CompatToolMap
          open(f"{desk}/config/config.vdf", "w"))
 vdf.dump({"UserLocalConfigStore": {"Software": {"Valve": {"Steam": {"apps": {"10": {"LaunchOptions": 'DXVK_FILTER_DEVICE_NAME="RTX 5070" %command%'}}}}}}},
          open(f"{desk}/userdata/{u}/config/localconfig.vdf", "w"))
-vdf.binary_dump({"shortcuts": {"0": {"appid": 5, "AppName": "Mod", "Exe": f'"{lib}/../Games/m.exe"', "LaunchOptions": ""}}},
+vdf.binary_dump({"shortcuts": {"0": {"appid": 5, "AppName": "Mod", "Exe": f'"{lib}/../Games/m.exe"', "LaunchOptions": ""},
+                               # set before the 32-bit build: gains the 32-bit path
+                               "1": {"appid": 6, "AppName": "Old32", "Exe": f'"{lib}/../Games/o.exe"',
+                                     "LaunchOptions": 'LD_PRELOAD="$LD_PRELOAD:$HOME/.local/lib/omarchy-nas/libstatfs-cache.so" w %command%'}}},
                 open(f"{desk}/userdata/{u}/config/shortcuts.vdf", "wb"))
 # The laptop: its own library, one shortcut of its own, one the desktop dropped.
 vdf.dump({"libraryfolders": {"0": {"path": "/home/x/.local/share/Steam", "apps": {}},
@@ -256,11 +278,15 @@ lf = vdf.load(open(f"{lap}/steamapps/libraryfolders.vdf"))["libraryfolders"]
 assert next(v for v in lf.values() if v["path"] == lib)["apps"] == {"10": "1", "20": "2"}, lf
 assert vdf.load(open(f"{lap}/config/config.vdf"))["InstallConfigStore"]["Software"]["Valve"]["Steam"]["CompatToolMapping"]["10"]["name"] == "GE-Proton"
 apps = vdf.load(open(f"{lap}/userdata/{u}/config/localconfig.vdf"))["UserLocalConfigStore"]["Software"]["Valve"]["Steam"]["apps"]
-assert apps["10"]["LaunchOptions"] == 'LD_PRELOAD="$LD_PRELOAD:$HOME/.local/lib/omarchy-nas/libstatfs-cache.so" DXVK_FILTER_DEVICE_NAME="NVIDIA" %command%', apps["10"]
+both = '$HOME/.local/lib/omarchy-nas/libstatfs-cache.so:$HOME/.local/lib/omarchy-nas/i386/libstatfs-cache.so'
+assert apps["10"]["LaunchOptions"] == f'LD_PRELOAD="$LD_PRELOAD:{both}" DXVK_FILTER_DEVICE_NAME="NVIDIA" %command%', apps["10"]
+sc = {s["AppName"]: s.get("LaunchOptions") for s in vdf.binary_load(open(f"{lap}/userdata/{u}/config/shortcuts.vdf", "rb"))["shortcuts"].values()}
+assert sc["Mod"] == f'LD_PRELOAD="$LD_PRELOAD:{both}" %command%', sc
+assert sc["Old32"] == f'LD_PRELOAD="$LD_PRELOAD:{both}" w %command%', sc
 assert apps["20"]["LaunchOptions"].endswith("libstatfs-cache.so\" %command%"), apps["20"]
 assert apps["30"]["LaunchOptions"] == "-x"
 names = sorted(s["AppName"] for s in vdf.binary_load(open(f"{lap}/userdata/{u}/config/shortcuts.vdf", "rb"))["shortcuts"].values())
-assert names == ["Laptop only", "Mod"], names
+assert names == ["Laptop only", "Mod", "Old32"], names
 PY
 grep -qx 'Exec=steam steam://rungameid/21508390912' "$la/applications/steam-shortcut-5.desktop" || fail "no launcher entry for the desktop's shortcut"
 grep -qx 'Name=Laptop only' "$la/applications/steam-shortcut-7.desktop" || fail "no launcher entry for the laptop's shortcut"
