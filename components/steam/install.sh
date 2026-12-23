@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Steam starts at login from its own "Run Steam when my computer starts"
-# setting (~/.config/autostart/steam.desktop). An extra Hyprland launch only
-# forwards to that instance, so remove it to keep a single startup path.
+# Whether Steam starts at login is its own "Run Steam when my computer starts"
+# setting (~/.config/autostart/steam.desktop), managed by
+# components/login-apps. Remove an extra Hyprland launch, so that setting is
+# the only startup path.
 autostart="$HOME/.config/hypr/autostart.lua"
 
 if [[ -f $autostart ]] && grep -Eq '^[[:space:]]*o\.launch_on_start\("steam( [^"]*)?"\)' "$autostart"; then
@@ -17,9 +18,6 @@ if [[ -f $autostart ]] && grep -Eq '^[[:space:]]*o\.launch_on_start\("steam( [^"
 else
   echo "Hyprland autostart has no duplicate Steam launch."
 fi
-
-[[ -f "$HOME/.config/autostart/steam.desktop" ]] ||
-  echo "Note: enable Steam > Settings > Interface > Run Steam when my computer starts."
 
 # Match Proton games' saved resolution to the current monitor (ultrawide or
 # 4K TV) before each launch; a mismatched exclusive-fullscreen mode makes

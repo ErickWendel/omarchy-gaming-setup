@@ -54,11 +54,13 @@ chmod +x "$root"/bin/*
 export PROMPTER_SUDO= PROMPTER_PACMAN="$root/bin/pacman" PROMPTER_AUR_ADD="$root/bin/aur-add" \
   PROMPTER_SYSTEMCTL="$root/bin/systemctl" PROMPTER_LSUSB="$root/bin/lsusb" PROMPTER_FLATPAK="$root/bin/flatpak" \
   PROMPTER_OMARCHY="$root/bin/omarchy" PROMPTER_SHELL=true PROMPTER_HELPER_DST="$root/home/bin/omarchy-prompter-screen" \
-  PROMPTER_PLUGIN_DST="$root/home/plugins/erickwendel.prompter" PROMPTER_MONITORS="$root/bin/monitors"
+  PROMPTER_PLUGIN_DST="$root/home/plugins/erickwendel.prompter" PROMPTER_MONITORS="$root/bin/monitors" \
+  PROMPTER_HYPR_DIR="$root/hypr" PROMPTER_HYPRCTL=true
+mkdir "$root/hypr"; echo 'require("hypr.displays")' >"$root/hypr/hyprland.lua"
 
 "$script" check >/dev/null && fail "check passed before install"
 "$script" dry-run >/dev/null
-[[ ! -e $root/installed && ! -e $root/enabled && ! -e $root/app && ! -e $root/home ]] || fail "dry-run changed something"
+[[ ! -e $root/installed && ! -e $root/enabled && ! -e $root/app && ! -e $root/home && ! -e $root/hypr/prompter.lua ]] || fail "dry-run changed something"
 
 echo evdi-dkms >"$root/installed"
 "$script" install >/dev/null || fail "install failed"
@@ -66,6 +68,8 @@ echo evdi-dkms >"$root/installed"
 [[ -e $root/enabled ]] || fail "install did not enable the service"
 [[ -e $root/app ]] || fail "install did not install QPrompt"
 [[ -x $PROMPTER_HELPER_DST ]] || fail "install did not install omarchy-prompter-screen"
+[[ -f $root/hypr/prompter.lua && $(tail -n1 "$root/hypr/hyprland.lua") == 'require("hypr.prompter")' ]] ||
+  fail "install did not load prompter.lua last"
 [[ -f $PROMPTER_PLUGIN_DST/BarWidget.qml && -f $PROMPTER_PLUGIN_DST/i18n/en.json ]] || fail "install did not install the bar widget"
 [[ $(cat "$root/enable-calls") == "erickwendel.prompter right" ]] || fail "install did not enable the bar widget"
 "$script" check >/dev/null || fail "check failed after install (unplugged)"
@@ -76,6 +80,7 @@ rm "$root/enabled"
 "$script" install >/dev/null || fail "second install failed"
 [[ $(wc -l <"$root/aur-calls") -eq 1 && $(wc -l <"$root/flatpak-calls") -eq 1 ]] ||
   fail "second install reinstalled packages"
+[[ $(grep -c hypr.prompter "$root/hypr/hyprland.lua") -eq 1 ]] || fail "second install required prompter.lua twice"
 [[ $(wc -l <"$root/enable-calls") -eq 1 ]] || fail "second install enabled the widget again"
 
 # omarchy-prompter-screen against a fake hyprctl that keeps the output state.
