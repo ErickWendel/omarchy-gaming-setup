@@ -142,7 +142,9 @@ eval "$src"
 # ---- client role refuses without the desktop's stream key
 sed 's/"role": "server"/"role": "client"/' "$root/machine.json" >"$root/client.json"
 machine_json="$root/client.json" "$nas/nas.sh" install >/dev/null 2>&1 && fail "client installed without a stream key"
-machine_json="$root/client.json" "$nas/nas.sh" dry-run | grep -q 'desk.local' || fail "client dry-run does not name the server"
+# Not piped to grep -q: it exits at the match, and pipefail then reports SIGPIPE.
+out=$(machine_json="$root/client.json" "$nas/nas.sh" dry-run)
+[[ $out == *desk.local* ]] || fail "client dry-run does not name the server"
 
 # ---- local prefixes: copy, bind, upload while playing, pull desktop changes
 pf="$root/prefixes"; marks="$pf/mounts"

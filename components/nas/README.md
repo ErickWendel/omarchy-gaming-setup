@@ -87,7 +87,7 @@ between them gets 34–48 MB/s (every byte crosses the air twice), and NFS
 reads at about 37 MB/s, so the share runs at the link's limit. A larger
 read-ahead did not help; `nconnect=4` (four TCP connections per mount) keeps
 one lost packet from stalling every read. What makes loads fast over Wi-Fi is
-not reading the network at all: the 200 GB FS-Cache keeps whatever a game
+not reading the network at all: the 400 GB FS-Cache keeps whatever a game
 read, and `omarchy-nas-warm` fills it ahead of time.
 
 Cyberpunk 2077 over Wi-Fi only (2026-12-21):
@@ -107,11 +107,27 @@ omarchy-nas-warm 1971870 --max-gb 40
 
 It reads the smallest files first, at idle priority, until the cache would
 drop below 10% free. Warming 1.9 GB took 67 s over Wi-Fi, and reading it again
-took 2 s. MK1 (163 GB) does not fit whole beside other games; pass
-`--max-gb`.
+took 2 s. Pass `--max-gb` to leave room for other games.
 
-The slow-storage warning that blocked MK1's online play is gone. The
-benchmark holds MK1's 60 FPS cap on Ultra with the 5080 at about 47% load and
+The cache is shared by every game. To make it bigger, raise `nas.cache_gb`
+and rerun `nas.sh install`: it grows in place and keeps its contents.
+
+MK1's slow-storage warning, which blocks online play, came back on 2026-12-22:
+its benchmark reported 20 MB/s. Bandwidth is not the limit there; the round
+trip of each small read is. Random 64 KB reads, one at a time:
+
+| Laptop reads from | Speed |
+|---|---|
+| The share, both machines on Wi-Fi | 15 MB/s (4.4 ms each) |
+| The share, laptop on a cable | 17-32 MB/s (about 2.8 ms each) |
+| FS-Cache, read before | 1,700-1,900 MB/s |
+
+Eight reads at once reach 105-116 MB/s, and a larger read-ahead changed
+nothing. A cable on the desktop as well should cut the round trip further (not
+measured). Plug the laptop's cable in before the share mounts: NFS keeps its
+Wi-Fi connections until it reconnects.
+
+The benchmark holds MK1's 60 FPS cap on Ultra with the 5080 at about 47% load and
 100 W of 175 W, so the fans stay quiet.
 
 ## NFSv3 and the metadata prewarm
@@ -327,6 +343,5 @@ components/nas/steam-sync erickwendel@erickwendel-msi-vectora16.local
 Run `./setup.sh` on the laptop too, so the wrappers those shortcuts call
 (`~/.local/bin/*`) exist there.
 
-Games the laptop already had on its own SSD (Cyberpunk 2077, Mortal Kombat 1)
-are also in the shared library; Steam uses one copy and the other is left
-alone.
+The laptop keeps no game installs of its own: its old copies of Cyberpunk 2077
+and Mortal Kombat 1 were deleted on 2026-12-22, and the space went to the cache.

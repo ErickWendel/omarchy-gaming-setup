@@ -24,7 +24,7 @@
       "Games",
       "Emulation"
     ],
-    "cache_gb": 200,
+    "cache_gb": 400,
     "local_prefixes": true,
     "local_tools": [
       "SteamLinuxRuntime_sniper",

@@ -499,6 +499,28 @@ check_steam_sync() {
 
 mount_unit_name() { systemd-escape --path ${2:+--suffix="${2#.}"} "$1"; }
 
+# Raising nas.cache_gb grows the cache in place, mounted or not, keeping what
+# is in it. A lower number is ignored: ext4 cannot shrink while mounted.
+grow_cache() {
+  local now_gb avail_gb dev
+  now_gb=$(($(stat -c %s -- "$cache_image") / 1073741824))
+  ((now_gb < cache_gb)) || return 0
+  avail_gb=$(df -BG --output=avail "$(dirname -- "$cache_image")" | tail -1 | tr -dc 0-9)
+  ((avail_gb > cache_gb - now_gb + 50)) \
+    || { say "Cache stays at ${now_gb}G: only ${avail_gb}G free to grow it to ${cache_gb}G"; return 0; }
+  as_root fallocate -l "${cache_gb}G" "$cache_image" || die "cannot grow $cache_image"
+  dev=$(findmnt -no SOURCE "$rootfs$cache_dir" 2>/dev/null)
+  if [[ -n $dev ]]; then
+    as_root losetup -c "$dev" || die "cannot resize $dev"
+  else
+    dev=$cache_image
+    as_root e2fsck -fp "$cache_image" >/dev/null
+    (($? <= 1)) || die "cannot check $cache_image"
+  fi
+  as_root resize2fs "$dev" >/dev/null 2>&1 || die "cannot resize the cache filesystem"
+  say "Grew the cache from ${now_gb}G to ${cache_gb}G"
+}
+
 install_client() {
   local share path name key=$stream_key_config
   [[ -n $key ]] || die "set nas.netdata_stream_key in config/machine.json (on the desktop: components/nas/nas.sh stream-key)"
@@ -526,6 +548,8 @@ install_client() {
     as_root fallocate -l "${cache_gb}G" "$cache_image" || die "cannot allocate $cache_image"
     as_root mkfs.ext4 -q -L omarchy-fscache "$cache_image" || die "cannot format $cache_image"
     say "Created a ${cache_gb}G cache image at ${cache_image#"$rootfs"}"
+  else
+    grow_cache
   fi
   put "$unit_dir/$(mount_unit_name "$cache_dir" .mount)" 644 <<EOF
 [Unit]
