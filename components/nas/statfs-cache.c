@@ -9,6 +9,9 @@
 // share is mounted with long attribute caching.
 //
 // Build: cc -O2 -shared -fPIC -o libstatfs-cache.so statfs-cache.c -ldl
+// and, for 32-bit games (Need for Speed Most Wanted, Underground 2), the same
+// with -m32: a preload only loads into processes of its own word size, and
+// nas.sh builds both.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
@@ -119,23 +122,34 @@ static void to_statfs(const struct statfs64 *in, struct statfs *out) {
   out->f_flags = in->f_flags;
 }
 
-static void to_statvfs(const struct statfs64 *in, struct statvfs *out) {
-  memset(out, 0, sizeof(*out));
-  out->f_bsize = in->f_bsize;
-  out->f_frsize = in->f_frsize ? in->f_frsize : in->f_bsize;
-  out->f_blocks = in->f_blocks;
-  out->f_bfree = in->f_bfree;
-  out->f_bavail = in->f_bavail;
-  out->f_files = in->f_files;
-  out->f_ffree = in->f_ffree;
-  out->f_favail = in->f_ffree;
-  memcpy(&out->f_fsid, &in->f_fsid, sizeof(out->f_fsid) < sizeof(in->f_fsid) ? sizeof(out->f_fsid) : sizeof(in->f_fsid));
-  out->f_flag = in->f_flags;
-  out->f_namemax = in->f_namelen;
+// struct statvfs and struct statvfs64 have the same fields; on 32-bit they
+// differ in width, so both are filled by this macro.
 #if __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 39)
-  out->f_type = in->f_type; /* glibc 2.39+ carries the type in statvfs too */
+#define SET_TYPE(out, in) ((out)->f_type = (in)->f_type) /* glibc 2.39+ carries the type in statvfs too */
+#else
+#define SET_TYPE(out, in) ((void)0)
 #endif
-}
+#define FILL_STATVFS(out, in)                                                  \
+  do {                                                                         \
+    memset((out), 0, sizeof(*(out)));                                          \
+    (out)->f_bsize = (in)->f_bsize;                                            \
+    (out)->f_frsize = (in)->f_frsize ? (in)->f_frsize : (in)->f_bsize;         \
+    (out)->f_blocks = (in)->f_blocks;                                          \
+    (out)->f_bfree = (in)->f_bfree;                                            \
+    (out)->f_bavail = (in)->f_bavail;                                          \
+    (out)->f_files = (in)->f_files;                                            \
+    (out)->f_ffree = (in)->f_ffree;                                            \
+    (out)->f_favail = (in)->f_ffree;                                           \
+    memcpy(&(out)->f_fsid, &(in)->f_fsid,                                      \
+           sizeof((out)->f_fsid) < sizeof((in)->f_fsid) ? sizeof((out)->f_fsid) \
+                                                        : sizeof((in)->f_fsid)); \
+    (out)->f_flag = (in)->f_flags;                                             \
+    (out)->f_namemax = (in)->f_namelen;                                        \
+    SET_TYPE(out, in);                                                         \
+  } while (0)
+
+static void to_statvfs(const struct statfs64 *in, struct statvfs *out) { FILL_STATVFS(out, in); }
+static void to_statvfs64(const struct statfs64 *in, struct statvfs64 *out) { FILL_STATVFS(out, in); }
 
 int fstatfs64(int fd, struct statfs64 *buf) { return cached_fd(fd, buf); }
 int statfs64(const char *path, struct statfs64 *buf) { return cached_path(path, buf); }
@@ -165,5 +179,20 @@ int statvfs(const char *path, struct statvfs *buf) {
   struct statfs64 fs;
   int rc = cached_path(path, &fs);
   if (rc == 0) to_statvfs(&fs, buf);
+  return rc;
+}
+
+// Separate functions in a 32-bit build (large-file programs call these).
+int fstatvfs64(int fd, struct statvfs64 *buf) {
+  struct statfs64 fs;
+  int rc = cached_fd(fd, &fs);
+  if (rc == 0) to_statvfs64(&fs, buf);
+  return rc;
+}
+
+int statvfs64(const char *path, struct statvfs64 *buf) {
+  struct statfs64 fs;
+  int rc = cached_path(path, &fs);
+  if (rc == 0) to_statvfs64(&fs, buf);
   return rc;
 }

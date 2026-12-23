@@ -1,9 +1,15 @@
 # YARG
 
 [YARG](https://yarg.in) is installed with the YARC launcher, which puts it in
-`/wdblack_4TB/Games/YARC/YARG Installs/<profile>/installation/YARG`. Songs
-live in `/wdblack_4TB/Games/YARC/Songs` (Clone Hero / Rock Band folders with
-`song.ini`, `.mid` and `.ogg`; YARG scans subfolders).
+`/wdblack_4TB/Games/YARC/YARG Installs/<profile>/installation/YARG`. The song
+library is four folders under `/wdblack_4TB/Games` (Clone Hero / Rock Band
+folders with `song.ini`, `.mid` and `.ogg`, or `.sng`; YARG scans subfolders):
+`YARC/Songs-UltimateREpack`, `CloneHero-Drive/Songs`,
+`CloneHero-Drive/[CHORUS]` and `CloneHero-Drive/[VOCAL ONLY]`, about 75,000
+songs. The launcher adds each one that exists to YARG's settings at every
+start, after any folder already listed, so a new account or machine sees the
+whole library. Before 2026-12-22 it added only `YARC/Songs`, which no longer
+exists, so the laptop's YARG had no songs and shared that empty list.
 
 ```bash
 ./components/yarg/install.sh          # Steam must be closed
@@ -41,12 +47,19 @@ folder, so YARG updates through the YARC launcher need no change here.
 YARG keeps its settings per user in `~/.config/unity3d/YARC/YARG/release`.
 Like `omarchy-pcsx2`:
 
-- Your launches copy `settings.json`, `profiles` (players and controller
-  bindings) and `custom` (themes, presets) to
-  `/wdblack_4TB/Games/YARC/omarchy-shared-settings` at start and exit.
+- Your launches share `settings.json`, `profiles` (players and controller
+  bindings) and `custom` (themes, presets) through
+  `/wdblack_4TB/Games/YARC/omarchy-shared-settings`, newest file wins: each
+  start takes the shared files newer than yours, and each start and exit
+  publishes yours that are newer than the shared ones. The desktop and the
+  laptop are both you, so bindings or players changed on either reach the
+  other at its next start. Before 2026-12-22 every owner launch only
+  published, so the laptop never took the desktop's profiles (YARG loaded 0)
+  and pushed its empty ones over the shared copy. Only the Linux build
+  shares: the Windows build keeps its own copy, with `Z:\` song paths.
 - Guest launches copy them from there at start. Scores, replays and the song
-  cache stay per account.
-- Both add the song folder to `SongFolders` when it is missing, so a fresh
+  cache stay per machine and account.
+- Both add each library folder that is missing to `SongFolders`, so a fresh
   account sees the songs on its first start.
 
 The guest reads the launcher through the shared Steam view
@@ -68,6 +81,18 @@ launcher adds `-monitor N` for the largest monitor (the ultrawide), or for
 `OMARCHY_YARG_MONITOR=<output>` (for example `HDMI-A-1`). Use
 `OMARCHY_YARG_BACKEND=x11` to go back to XWayland. A `-force-x11`,
 `-force-wayland` or `-monitor` argument always wins.
+
+### GPU
+
+On the laptop (RTX 5080 beside a Radeon 610M), YARG's OpenGL goes through
+EGL, which picks the GPU driving the screen: YARG ran on the Radeon. When an
+NVIDIA GPU is present and another GPU drives a connected screen, the
+launcher turns on NVIDIA's render offload (`__NV_PRIME_RENDER_OFFLOAD=1`, NVIDIA's EGL vendor file,
+`__GLX_VENDOR_LIBRARY_NAME=nvidia`, `__VK_LAYER_NV_optimus=NVIDIA_only`).
+YARG's `Player.log` then shows "Renderer: NVIDIA GeForce RTX 5080 Laptop
+GPU" (2026-12-22). The desktop's monitors are on its RTX 5070 (its Intel
+iGPU drives none), so nothing changes there.
+`OMARCHY_YARG_GPU=nvidia` forces the offload, `=default` turns it off.
 
 ## Guitar (CRKD)
 
@@ -106,13 +131,15 @@ the empty one (frets show nothing on the Binds screen). Unplug the unpaired
 dongle (blinking light). Checked 2026-11-21: GH5 guitar and drum kit both
 work this way.
 
-Overrides: `OMARCHY_YARG_DIR`, `OMARCHY_YARG_SONGS`,
-`OMARCHY_YARG_SHARED_SETTINGS`, `OMARCHY_YARG_PLATFORM`, `OMARCHY_YARG_BACKEND`, `OMARCHY_YARG_MONITOR`,
+Overrides: `OMARCHY_YARG_DIR`, `OMARCHY_YARG_SONGS` (song folders,
+colon-separated), `OMARCHY_YARG_SHARED_SETTINGS`, `OMARCHY_YARG_PLATFORM`,
+`OMARCHY_YARG_BACKEND`, `OMARCHY_YARG_MONITOR`, `OMARCHY_YARG_GPU`,
 `YARG_BIN`.
 
 ## Adding songs
 
-Unpack them anywhere inside `/wdblack_4TB/Games/YARC/Songs` and use
+Unpack them anywhere inside one of the library folders (for example
+`/wdblack_4TB/Games/CloneHero-Drive/Songs`) and use
 **Refresh Song Library** in YARG's settings.
 
 ## Opening folders from YARG

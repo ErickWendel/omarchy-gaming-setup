@@ -5,14 +5,27 @@ set -euo pipefail
 # with the shared song library and the owner's settings.
 #
 # YARG keeps everything in ~/.config/unity3d/YARC/YARG/<release|nightly>, per
-# user. The
-# owner of this launcher (whose home it is installed in) publishes settings
-# and profiles to the games disk at each start and exit; the Steam guest,
-# which sees nothing of the owner's home, takes them at each start. Scores,
-# replays and the song cache stay per user.
+# user. The owner of this launcher (whose home it is installed in) shares
+# settings, profiles and bindings through the games disk with their other
+# machines, newest file wins: each start takes the shared files that are newer
+# than its own, and each start and exit publishes its own that are newer than
+# the shared ones. The desktop and the laptop (which reads the games disk over
+# the NAS) are both the owner, so a change made on either reaches the other.
+# The Steam guest, which sees nothing of the owner's home, takes them at each
+# start and never publishes. Scores, replays and the song cache stay per
+# machine and user.
 
 yarc_dir=${OMARCHY_YARG_DIR:-/wdblack_4TB/Games/YARC}
-songs_dir=${OMARCHY_YARG_SONGS:-$yarc_dir/Songs}
+# The song library (the same folders as game-playlists.py's LIBRARY). Each
+# one that exists is added to YARG's settings at every start; a missing one
+# is skipped. OMARCHY_YARG_SONGS replaces the list (colon-separated).
+games_dir=$(dirname -- "$yarc_dir")
+if [[ -n ${OMARCHY_YARG_SONGS:-} ]]; then
+  IFS=: read -r -a song_dirs <<<"$OMARCHY_YARG_SONGS"
+else
+  song_dirs=("$yarc_dir/Songs-UltimateREpack" "$games_dir/CloneHero-Drive/Songs"
+             "$games_dir/CloneHero-Drive/[CHORUS]" "$games_dir/CloneHero-Drive/[VOCAL ONLY]")
+fi
 shared_settings=${OMARCHY_YARG_SHARED_SETTINGS:-$yarc_dir/omarchy-shared-settings}
 unity_dir=${XDG_CONFIG_HOME:-$HOME/.config}/unity3d/YARC/YARG
 # Which YARC install to start: nightly (career mode; builds tagged bNNNN) or
@@ -89,50 +102,67 @@ config_for() { # yarg binary
 winpath() { printf 'Z:%s\n' "${1//\//\\}"; }
 
 # Copies only; never deletes, so a wrong path cannot cost anything.
-copy_settings() { # from to
-  local item
-  mkdir -p -- "$2" || return 1
+copy_settings() { # from to [rsync options]
+  local item from=$1 to=$2
+  shift 2
+  mkdir -p -- "$to" || return 1
   for item in "${shared_items[@]}"; do
-    [[ -e $1/$item ]] || continue
-    rsync -rt --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r -- "$1/$item" "$2/" || return 1
+    [[ -e $from/$item ]] || continue
+    rsync -rt --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$@" -- "$from/$item" "$to/" || return 1
   done
 }
 
+is_owner() { [[ $(id -un) == "$launcher_owner" ]]; }
+
+# The owner copies with --update both ways: only files newer than the other
+# side's, so the machine that changed a file last wins and an older copy
+# never overwrites it. The shared copy is the Linux build's (song folders as
+# Linux paths); the Windows build keeps its own in its Wine prefix (Z:\
+# paths), so it neither takes nor publishes.
 publish_settings() {
-  [[ $(id -un) == "$launcher_owner" && -d $yarc_dir ]] || return 0
-  copy_settings "$config_dir" "$shared_settings" ||
+  is_owner && [[ $platform == linux && -d $yarc_dir ]] || return 0
+  copy_settings "$config_dir" "$shared_settings" --update ||
     echo "omarchy-yarg: could not share settings in $shared_settings" >&2
 }
 
 take_shared_settings() {
-  [[ -n $launcher_owner && $(id -un) != "$launcher_owner" && -f $shared_settings/settings.json ]] || return 0
-  copy_settings "$shared_settings" "$config_dir" ||
-    echo "omarchy-yarg: could not copy shared settings from $shared_settings" >&2
+  [[ -n $launcher_owner && -f $shared_settings/settings.json ]] || return 0
+  if is_owner; then
+    [[ $platform == linux ]] || return 0
+    copy_settings "$shared_settings" "$config_dir" --update
+  else
+    copy_settings "$shared_settings" "$config_dir"
+  fi || echo "omarchy-yarg: could not copy shared settings from $shared_settings" >&2
 }
 
 # The song library is listed even before anyone opened YARG's settings.
+# Folders already listed keep their place; YARG's own additions stay.
 ensure_song_folder() {
-  [[ -d $songs_dir ]] || return 0
-  local folder=$songs_dir
-  [[ $platform == windows ]] && folder=$(winpath "$songs_dir")
+  local dir folders=()
+  for dir in "${song_dirs[@]}"; do
+    [[ -d $dir ]] || continue
+    if [[ $platform == windows ]]; then folders+=("$(winpath "$dir")"); else folders+=("$dir"); fi
+  done
+  ((${#folders[@]})) || return 0
   mkdir -p -- "$config_dir"
-  python3 -I - "$config_dir/settings.json" "$folder" <<'EOF' ||
+  python3 -I - "$config_dir/settings.json" "${folders[@]}" <<'EOF' ||
 import json, os, sys
-path, songs = sys.argv[1], sys.argv[2]
+path, songs = sys.argv[1], sys.argv[2:]
 try:
     with open(path) as f:
         data = json.load(f)
 except FileNotFoundError:
     data = {}
 folders = data.setdefault("SongFolders", [])
-if songs not in folders:
-    folders.append(songs)
+missing = [s for s in songs if s not in folders]
+if missing:
+    folders.extend(missing)
     tmp = path + ".omarchy-tmp"
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
 EOF
-    echo "omarchy-yarg: could not add $songs_dir to $config_dir/settings.json" >&2
+    echo "omarchy-yarg: could not add the song folders to $config_dir/settings.json" >&2
 }
 
 if [[ ${1:-} == --print-yarg ]]; then
@@ -247,6 +277,32 @@ take_shared_settings
 ensure_song_folder
 publish_settings
 
+# On the laptop the songs are on the desktop's games share, and YARG checks
+# its song cache one file at a time: a round trip each over Wi-Fi (~7 ms). A
+# rescan of the ~510k files and folders took 8 minutes once the kernel had
+# dropped their metadata. omarchy-nas-prewarm (components/nas, installed on
+# the laptop only) loads it 64 requests at a time beside YARG's start, about
+# 60 s cold and seconds when cached, and YARG's checks then answer locally:
+# that rescan finished 22 s after a prewarm began (2026-12-22). It runs from
+# here, not from the prewarm service, because the kernel keeps permission
+# answers per login: started by this launcher, YARG can use them.
+prewarm_songs() {
+  local prewarm=${OMARCHY_YARG_PREWARM:-omarchy-nas-prewarm} folders=()
+  command -v "$prewarm" >/dev/null 2>&1 && [[ -f $config_dir/settings.json ]] || return 0
+  mapfile -t folders < <(python3 -I - "$config_dir/settings.json" 2>/dev/null <<'EOF'
+import json, os, sys
+for f in json.load(open(sys.argv[1])).get("SongFolders", []):
+    if f[:2].upper() == "Z:":  # the Windows build's view of the same folders
+        f = f[2:].replace("\\", "/")
+    if f.startswith("/") and os.path.isdir(f):
+        print(f)
+EOF
+  )
+  ((${#folders[@]})) || return 0
+  "$prewarm" "${folders[@]}" >/dev/null 2>&1 &
+}
+prewarm_songs
+
 # Song videos. YARG plays them through libVLC 4 when its libVLCUnityPlugin.so
 # finds libvlc.so.12, else through Unity's VideoPlayer, which on Linux decodes
 # VP8 WebM only (components/yarg/webm-videos.py makes bg.webm copies). A
@@ -284,6 +340,37 @@ open_shim_dir() {
 }
 if shim=$(open_shim_dir) && [[ -n $shim ]]; then
   export PATH="$shim:$PATH"
+fi
+
+# GPU. On the laptop the Radeon 610M drives the screen and the RTX 5080 sits
+# beside it. YARG's OpenGL goes through EGL, which picks the GPU driving the
+# screen: the Radeon. NVIDIA's render offload puts YARG on the NVIDIA GPU
+# instead (Player.log: "Renderer: NVIDIA GeForce RTX 5080 Laptop GPU",
+# 2026-12-22). Only when another GPU drives a connected screen: the desktop's
+# monitors are on its RTX 5070 (its Intel iGPU drives none), and YARG already
+# renders there. OMARCHY_YARG_GPU=nvidia forces the offload, =default never.
+screen_on_another_gpu() {
+  local card nvidia=0 other_screen=0 out
+  for card in "${OMARCHY_YARG_DRM:-/sys/class/drm}"/card*; do
+    [[ $card =~ /card[0-9]+$ && -r $card/device/vendor ]] || continue
+    if [[ $(<"$card/device/vendor") == 0x10de ]]; then
+      nvidia=1
+    else
+      for out in "$card"-*/status; do
+        [[ -r $out && $(<"$out") == connected ]] && other_screen=1
+      done
+    fi
+  done
+  ((nvidia && other_screen))
+}
+case ${OMARCHY_YARG_GPU:-auto} in
+  nvidia) offload=1 ;;
+  auto) screen_on_another_gpu && offload=1 || offload=0 ;;
+  *) offload=0 ;;
+esac
+if ((offload)); then
+  export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only
+  export __EGL_VENDOR_LIBRARY_FILENAMES=${OMARCHY_YARG_NVIDIA_EGL:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}
 fi
 
 status=0

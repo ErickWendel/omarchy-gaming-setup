@@ -10,9 +10,10 @@
 # it is specific to each GPU, so it never goes back to the desktop.
 #
 #   start  after SteamLibrary mounts: copy or refresh each prefix, bind it
-#   sync   every minute (timer): upload what changed, including while a game
-#          runs, so the desktop is never far behind; once a game has exited
-#          the next pass uploads its final state. Prefixes the desktop changed
+#   sync   every minute (timer): upload what changed, but never while a game
+#          runs: the uploads would share the Wi-Fi link with the game's own
+#          reads. The first pass after the game exits uploads its final
+#          state, and stop does the same at shutdown. Prefixes the desktop changed
 #          since the last sync are pulled while no game of theirs runs here.
 #          New installs are picked up the same way.
 #   stop   before SteamLibrary unmounts: final upload, then unbind
@@ -30,8 +31,10 @@ source "$conf" # NAS_ROOT, NAS_USER
 user=${NAS_USER:?NAS_USER missing from $conf}
 home=$(getent passwd "$user" | cut -d: -f6)
 library=${OMARCHY_NAS_LIBRARY:-$NAS_ROOT/SteamLibrary/steamapps}
-# The share as it is underneath the local binds: a plain (non-recursive) bind
-# of compatdata shows the desktop's directories, not the overlays.
+# The share as it is underneath the local binds, showing the desktop's
+# directories, not the overlays: its own mount with a 3 s attribute cache
+# (nas.sh), so a save made on the desktop is seen on the next pass; without
+# that mount, a plain (non-recursive) bind of compatdata.
 shared=${OMARCHY_NAS_SHARED_VIEW:-/run/omarchy-nas/compatdata}
 local_dir=${OMARCHY_NAS_PREFIX_DIR:-$home/.local/share/omarchy-nas/compatdata}
 shader_dir=${OMARCHY_NAS_SHADER_DIR:-$home/.local/share/omarchy-nas/shadercache}
@@ -48,6 +51,7 @@ copy() { run_user rsync -a --update --no-specials --no-devices "$1/" "$2/"; }
 
 bound() { "$mountpoint_cmd" -q "$library/compatdata/$1"; }
 running() { pgrep -f "AppId=$1( |$)" >/dev/null 2>&1; }
+playing() { pgrep -f "${OMARCHY_NAS_PLAYING_PATTERN:-SteamLaunch AppId=}" >/dev/null 2>&1; }
 
 # Steam games of the shared library that have a prefix.
 apps() {
@@ -119,6 +123,7 @@ start() {
 
 sync_all() {
   "$mountpoint_cmd" -q "$shared" || exit 0
+  playing && exit 0 # leave the link to the game; the next pass after it exits catches up
   local id
   for id in $(apps); do
     if ! bound "$id"; then

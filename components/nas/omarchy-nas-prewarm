@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Laptop side: load a game folder's metadata from the share, no file data.
+
+    omarchy-nas-prewarm <folder>... [--refresh] [--workers N]
+                                 prewarm folders now; --refresh first asks
+                                 the desktop for fresh attributes
+    omarchy-nas-prewarm --watch  user service: prewarm each game from the
+                                 share as it starts
+
+A game's loader opens thousands of files one after another, and over the
+share each first open costs round trips to the desktop: a LOOKUP for the
+name and an ACCESS for the permission check, ~4 ms each on Wi-Fi. This walks
+the folder with many requests in flight instead: it lists every directory
+(names and attributes come back with the listing) and opens and closes every
+file, which fills the kernel's permission cache. With the mounts' hour-long
+attribute cache (actimeo=3600) and nocto, the game's own opens then go to
+the desktop zero times. File contents are not read: the files a game reads
+come once from the desktop and after that from FS-Cache on the SSD.
+
+Measured on Forza Horizon 5 (22k files, 3k folders) over Wi-Fi, page cache
+dropped as after a boot: the walk takes 3.4 s, a repeat 0.5 s with no NFS
+requests, and opening 3,000 of its files then takes 0.04 s with none either
+(27 s on NFS 4.1 without it).
+
+Two kernel rules shape how it runs:
+- Every access() call goes to the server, so files are opened instead (NFSv3
+  sends no OPEN or CLOSE).
+- A cached permission answer is ignored by a process whose login is newer
+  than the answer. So --watch is a user service (omarchy-nas-prewarm.service
+  in systemd --user), not root running a fresh login per game: it shares the
+  login of the session Steam runs in, and the game uses its answers.
+
+--watch looks every second for new Steam launches (SteamLaunch AppId=...,
+which non-Steam shortcuts use too) whose command line names a folder on the
+share. For a Steam game it first reads the build id from its appmanifest
+through the lease mount (attributes cached for seconds there, not an hour).
+When the build changed since the last launch, Steam updated the game on the
+desktop, so every file's attributes are fetched fresh (statx with
+AT_STATX_FORCE_SYNC) before the walk, and the game never sees a stale size.
+"""
+import ctypes
+import json
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+CONF = os.environ.get("OMARCHY_NAS_CONF", "/etc/omarchy-nas.conf")
+STATE = os.environ.get(
+    "OMARCHY_NAS_PREWARM_STATE",
+    os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                 "omarchy-nas", "prewarm.json"))
+LEASE_DIR = os.environ.get("OMARCHY_NAS_LEASE_DIR", "/run/omarchy-nas/lease")
+PROC = os.environ.get("OMARCHY_NAS_PROC", "/proc")
+
+AT_FDCWD = -100
+AT_SYMLINK_NOFOLLOW = 0x100
+AT_STATX_FORCE_SYNC = 0x2000
+STATX_BASIC_STATS = 0x7FF
+_libc = ctypes.CDLL(None, use_errno=True)
+
+
+def force_sync_stat(path: str) -> None:
+    """Ask the server for this file's attributes now, whatever is cached."""
+    buf = ctypes.create_string_buffer(256)
+    _libc.statx(AT_FDCWD, os.fsencode(path), AT_SYMLINK_NOFOLLOW | AT_STATX_FORCE_SYNC,
+                STATX_BASIC_STATS, buf)
+
+
+def prewarm(root: str, workers: int = 64, refresh: bool = False) -> str:
+    start = time.monotonic()
+    files: list[str] = []
+
+    def listdir(path: str) -> list[str]:
+        subdirs = []
+        if refresh:
+            force_sync_stat(path)
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirs.append(entry.path)
+                        else:
+                            files.append(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return subdirs
+
+    def check(path: str) -> None:
+        if refresh:
+            force_sync_stat(path)
+        try:
+            os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY))
+        except OSError:
+            pass
+
+    dirs = 1
+    with ThreadPoolExecutor(workers) as pool:
+        level = [root]
+        while level:  # breadth first, a whole level of folders at a time
+            level = [d for subdirs in pool.map(listdir, level) for d in subdirs]
+            dirs += len(level)
+        list(pool.map(check, files, chunksize=64))
+    return (f"{len(files)} files, {dirs} folders in "
+            f"{time.monotonic() - start:.1f} s{' (refreshed)' if refresh else ''} ({root})")
+
+
+def read_conf() -> dict:
+    conf = {}
+    try:
+        with open(CONF) as f:
+            lines = f.readlines()
+        for line in lines:
+            m = re.match(r'^(\w+)="?(.*?)"?$', line.strip())
+            if m:
+                conf[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return conf
+
+
+# Steam's own tools on the share. A launch's command line names them before
+# the game (reaper SteamLaunch AppId=N -- .../SteamLinuxRuntime_sniper/...
+# -- .../proton waitforexitandrun <game>), and the laptop runs them from its
+# SSD anyway (nas.sh local_tools).
+STEAM_TOOLS = re.compile(r"/steamapps/common/(SteamLinuxRuntime[^/]*|Proton[^/]*|Steamworks Shared)$")
+
+
+def launches(root: str):
+    """(pid, appid, game folder) for each running Steam launch on the share."""
+    folder = re.compile(re.escape(root) + r"/(SteamLibrary/steamapps/common|Games|Emulation)/[^/\x00\"']+")
+    for pid in os.listdir(PROC):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"{PROC}/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if "SteamLaunch" not in cmd:
+            continue
+        appid = re.search(r"AppId=(\d+)", cmd)
+        found = next((m.group(0) for m in folder.finditer(cmd) if not STEAM_TOOLS.search(m.group(0))), None)
+        if appid and found:
+            yield int(pid), appid.group(1), found
+
+
+def buildid(appid: str):
+    try:
+        with open(f"{LEASE_DIR}/steamapps/appmanifest_{appid}.acf") as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r'"buildid"\s+"(\d+)"', text)
+    return m.group(1) if m else None
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+    os.replace(tmp, STATE)
+
+
+def tick(root: str, state: dict, seen: set, run, now=time.time) -> list:
+    """One pass of --watch: prewarm newly started games; returns log lines.
+
+    run(folder, refresh) does the walk. A game counts as started when its app
+    id shows up with no process of it running a second ago: one launch can
+    start several SteamLaunch processes.
+    """
+    log, current = [], set()
+    for _pid, appid, folder in launches(root):
+        if appid in current or appid in seen:
+            current.add(appid)
+            continue
+        current.add(appid)
+        game = state.setdefault(appid, {})
+        build = buildid(appid)
+        refresh = bool(build and game.get("build") and build != game["build"])
+        if refresh:
+            log.append(f"{appid} changed on the desktop (build {game['build']} -> {build})")
+        if build:
+            game["build"] = build
+        # Every launch, even right after the last one: what is still cached
+        # answers locally, so a repeat costs about a second.
+        log.append(run(folder, refresh))
+        game["at"] = now()
+    seen.clear()
+    seen.update(current)  # app ids running now; one that stops can start again
+    return log
+
+
+def watch() -> int:
+    root = read_conf().get("NAS_ROOT", "/wdblack_4TB")
+    state, seen = load_state(), set()
+    print(f"omarchy-nas-prewarm: watching for games from {root}", flush=True)
+    while True:
+        log = tick(root, state, seen, lambda folder, refresh: prewarm(folder, refresh=refresh))
+        for line in log:
+            print(f"omarchy-nas-prewarm: {line}", flush=True)
+        if log:
+            save_state(state)
+        time.sleep(1)
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args == ["--watch"]:
+        return watch()
+    workers, refresh = 64, False
+    if "--workers" in args:
+        i = args.index("--workers")
+        workers = int(args[i + 1])
+        del args[i : i + 2]
+    if "--refresh" in args:
+        args.remove("--refresh")
+        refresh = True
+    if not args or not all(os.path.isdir(a) for a in args):
+        print("usage: omarchy-nas-prewarm <folder>... [--refresh] [--workers N] | --watch", file=sys.stderr)
+        return 2
+    for folder in args:
+        print(f"omarchy-nas-prewarm: {prewarm(folder, workers, refresh)}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

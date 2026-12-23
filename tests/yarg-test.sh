@@ -12,8 +12,10 @@ me=$(id -un)
 export OMARCHY_YARG_PLATFORM=linux
 export OMARCHY_YARG_BACKEND=x11
 export OMARCHY_YARG_VLC="$test_root/no-vlc"
+export OMARCHY_YARG_PREWARM="$test_root/no-prewarm"   # the laptop's omarchy-nas-prewarm, faked below
 export OMARCHY_YARG_DIR="$test_root/YARC"
-songs="$OMARCHY_YARG_DIR/Songs"
+songs="$OMARCHY_YARG_DIR/Songs-UltimateREpack"   # the only default song folder that exists here
+export OMARCHY_YARG_DRM="$test_root/drm"          # no GPUs unless a test adds them
 shared="$OMARCHY_YARG_DIR/omarchy-shared-settings"
 owner_cfg="$test_root/owner/release"
 guest_cfg="$test_root/guest/release"
@@ -41,6 +43,25 @@ python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["SongFo
 [[ -f $shared/settings.json && -f $shared/profiles/bindings.json ]] || fail "owner settings not published"
 [[ ! -e $shared/scores ]] || fail "scores were published"
 
+# Owner on another machine (the laptop): takes the shared files newer than
+# its own at start; keeps its own when they are newer and publishes them.
+lap_cfg="$test_root/laptop/release"
+mkdir -p "$lap_cfg/profiles"
+echo '{"SongFolders": []}' >"$lap_cfg/settings.json"
+echo '[]' >"$lap_cfg/profiles/bindings.json"
+touch -d '2 days ago' "$lap_cfg/settings.json" "$lap_cfg/profiles/bindings.json"
+OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$lap_cfg "$launcher"
+grep -q '"bind": 1' "$lap_cfg/profiles/bindings.json" || fail "owner did not take newer shared bindings"
+python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["VSync"]' "$lap_cfg/settings.json" || fail "owner did not take newer shared settings"
+echo '{"bind": 2}' >"$lap_cfg/profiles/bindings.json"    # changed on the laptop: newest
+OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$lap_cfg "$launcher"
+grep -q '"bind": 2' "$lap_cfg/profiles/bindings.json" || fail "older shared bindings overwrote the laptop's newer ones"
+grep -q '"bind": 2' "$shared/profiles/bindings.json" || fail "laptop's newer bindings not published"
+touch -d '3 days ago' "$owner_cfg/profiles/bindings.json"   # the desktop's copy is now the older one
+OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher"
+grep -q '"bind": 2' "$owner_cfg/profiles/bindings.json" || fail "desktop did not take the laptop's newer bindings"
+grep -q '"bind": 2' "$shared/profiles/bindings.json" || fail "desktop's older bindings overwrote the shared ones"
+
 # Second owner run does not duplicate the song folder.
 OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher"
 python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["SongFolders"]==[sys.argv[2]]' \
@@ -57,6 +78,17 @@ rm -rf -- "$shared" "$guest_cfg"
 OMARCHY_YARG_OWNER=someone-else OMARCHY_YARG_CONFIG=$guest_cfg "$launcher"
 python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["SongFolders"]==[sys.argv[2]]' \
   "$guest_cfg/settings.json" "$songs" || fail "fresh guest has no song folder"
+
+# Every default song folder that exists is added, in the library's order,
+# after the ones already listed; missing ones are skipped.
+chorus="$test_root/CloneHero-Drive/[CHORUS]"
+mkdir -p "$chorus"
+echo '{"SongFolders": ["/mine"]}' >"$test_root/lib.json"
+mkdir -p "$test_root/lib"; mv "$test_root/lib.json" "$test_root/lib/settings.json"
+OMARCHY_YARG_OWNER=someone-else OMARCHY_YARG_SHARED_SETTINGS=$test_root/none OMARCHY_YARG_CONFIG=$test_root/lib "$launcher"
+python3 -I -c 'import json,sys; f=json.load(open(sys.argv[1]))["SongFolders"]; assert f==["/mine", sys.argv[2], sys.argv[3]], f' \
+  "$test_root/lib/settings.json" "$songs" "$chorus" || fail "song library not listed: $(cat "$test_root/lib/settings.json")"
+rm -rf -- "$test_root/CloneHero-Drive"
 
 # Exit status of YARG is passed through.
 printf '#!/bin/sh\nexit 3\n' >"$install_dir/YARG"
@@ -85,6 +117,37 @@ OMARCHY_YARG_BACKEND=auto WAYLAND_DISPLAY= OMARCHY_YARG_OWNER=$me OMARCHY_YARG_C
 [[ $(cat "$test_root/ran") == "$loc -x" ]] || fail "Wayland forced without a Wayland session"
 OMARCHY_YARG_BACKEND=wayland OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher" -force-x11
 [[ $(cat "$test_root/ran") == "$loc -force-x11" ]] || fail "-force-x11 not respected"
+
+# Song folders are prewarmed (laptop: omarchy-nas-prewarm), Windows paths
+# included, missing folders skipped.
+cat >"$test_root/prewarm" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"$test_root/prewarmed"
+EOF
+chmod +x "$test_root/prewarm"
+mkdir -p "$test_root/more songs"
+python3 -I -c 'import json,sys; json.dump({"SongFolders": [sys.argv[2], "Z:"+sys.argv[3].replace("/","\\"), "/missing"]}, open(sys.argv[1],"w"))' \
+  "$owner_cfg/settings.json" "$songs" "$test_root/more songs"
+OMARCHY_YARG_PREWARM="$test_root/prewarm" OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher"
+for _ in $(seq 50); do [[ -s $test_root/prewarmed ]] && break; sleep 0.1; done
+[[ $(cat "$test_root/prewarmed" 2>/dev/null) == "$songs"$'\n'"$test_root/more songs" ]] || fail "song folders not prewarmed: $(cat "$test_root/prewarmed" 2>/dev/null)"
+
+# GPU: NVIDIA render offload when another GPU drives a connected screen.
+printf '#!/usr/bin/env bash\necho "${__NV_PRIME_RENDER_OFFLOAD:-} ${__EGL_VENDOR_LIBRARY_FILENAMES:-}" >"%s"\n' "$test_root/ran" >"$install_dir/YARG"
+gpu() { # card vendor [connected output]
+  mkdir -p "$OMARCHY_YARG_DRM/card$1/device" "$OMARCHY_YARG_DRM/card$1-DP-$1"; echo "$2" >"$OMARCHY_YARG_DRM/card$1/device/vendor"
+  echo "${3:-disconnected}" >"$OMARCHY_YARG_DRM/card$1-DP-$1/status"; }
+run_gpu() { OMARCHY_YARG_NVIDIA_EGL=/nv.json OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher" "$@"; }
+gpu 1 0x10de connected
+run_gpu; [[ $(cat "$test_root/ran") == " " ]] || fail "offload on a machine with only an NVIDIA GPU"
+gpu 0 0x8086   # the desktop: an Intel iGPU with no screen
+run_gpu; [[ $(cat "$test_root/ran") == " " ]] || fail "offload while the NVIDIA GPU drives the screens"
+gpu 2 0x1002 connected   # the laptop: the Radeon drives the panel
+run_gpu; [[ $(cat "$test_root/ran") == "1 /nv.json" ]] || fail "no NVIDIA offload with the screen on the Radeon: $(cat "$test_root/ran")"
+OMARCHY_YARG_GPU=default run_gpu; [[ $(cat "$test_root/ran") == " " ]] || fail "OMARCHY_YARG_GPU=default still offloads"
+rm -rf -- "$OMARCHY_YARG_DRM"
+OMARCHY_YARG_GPU=nvidia run_gpu; [[ $(cat "$test_root/ran") == "1 /nv.json" ]] || fail "OMARCHY_YARG_GPU=nvidia did not offload"
+printf '#!/usr/bin/env bash\necho "$*" >"%s"\n' "$test_root/ran" >"$install_dir/YARG"
 
 # No install: clear error.
 YARG_BIN="$test_root/missing" "$launcher" 2>"$test_root/err" && fail "ran without YARG"

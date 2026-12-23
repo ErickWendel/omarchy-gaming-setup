@@ -35,6 +35,12 @@ bar_cmd=${OMARCHY_NAS_BAR:-omarchy}
 cache_image=$rootfs/var/cache/omarchy-nas-fscache.img
 cache_dir=/var/cache/fscache
 cachefilesd_conf=$rootfs/etc/cachefilesd.conf
+lease_dir=/run/omarchy-nas/lease
+lease_unit='run-omarchy\x2dnas-lease.mount'
+wifi_conf=$rootfs/etc/modprobe.d/omarchy-nas-wifi.conf
+sysctl_conf=$rootfs/etc/sysctl.d/90-omarchy-nas.conf
+vfs_cache_pressure=10
+mt7921_dir=$rootfs/sys/module/mt7921_common
 user_unit_dir=${OMARCHY_NAS_USER_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
 
 role=$(machine_role)
@@ -245,6 +251,7 @@ install_server() {
   as_root "$systemctl_cmd" daemon-reload
 
   ufw_allow 2049 omarchy-nas-nfs
+  ufw_allow 20048 omarchy-nas-mountd
   ufw_allow 19999 omarchy-nas-netdata
 
   enable_now nfs-server.service
@@ -277,7 +284,7 @@ check_server() {
   fail() { say "FAIL nas: $*"; failures=$((failures + 1)); }
   [[ -r $conf_file ]] && grep -qx "NAS_CLIENT=$nas_client" "$conf_file" \
     && ok "server settings for $nas_client" || fail "$conf_file missing or out of date (run install)"
-  same "$component_dir/nfs.conf" "$nfs_conf" && ok "NFSv4-only server settings" || fail "$nfs_conf missing or outdated"
+  same "$component_dir/nfs.conf" "$nfs_conf" && ok "NFS server settings (v3 for games, fixed mountd port)" || fail "$nfs_conf missing or outdated"
   for unit in omarchy-nas-allow omarchy-nas-sleep-guard; do
     same "$component_dir/$unit" "$bin_dir/$unit" && ok "$unit installed" || fail "$bin_dir/$unit missing or outdated"
   done
@@ -348,15 +355,33 @@ UNIT
 # Each shared game's Proton prefix runs from the laptop's SSD and syncs back
 # in the background; see omarchy-nas-prefixes for why and how.
 install_local_prefixes() {
-  local share_unit
+  local share_unit view_unit
   share_unit=$(mount_unit_name "$nas_root/SteamLibrary" .mount)
+  view_unit=$(mount_unit_name /run/omarchy-nas/compatdata .mount)
   put "$bin_dir/omarchy-nas-prefixes" 755 <"$component_dir/omarchy-nas-prefixes"
   put "$bin_dir/omarchy-nas-warm" 755 <"$component_dir/omarchy-nas-warm"
+  # The sync's view of the desktop's prefixes: its own mount, not a bind of
+  # SteamLibrary, so attributes last 3 s instead of the games' hour and a
+  # save made on the desktop is seen on the next pass.
+  put "$unit_dir/$view_unit" 644 <<UNIT
+[Unit]
+Description=The desktop's Proton prefixes, as the prefix sync sees them
+BindsTo=$share_unit
+After=$share_unit
+
+[Mount]
+What=$nas_server:$nas_root/SteamLibrary/steamapps/compatdata
+Where=/run/omarchy-nas/compatdata
+Type=nfs
+Options=nfsvers=3,proto=tcp,port=2049,mountport=20048,mountproto=tcp,hard,timeo=50,retrans=3,noatime,actimeo=3,nosharecache,local_lock=all,_netdev
+TimeoutSec=20
+UNIT
   put "$unit_dir/omarchy-nas-prefixes.service" 644 <<UNIT
 [Unit]
 Description=Run the shared games' Proton prefixes from the laptop
 BindsTo=$share_unit
-After=$share_unit
+After=$share_unit $view_unit
+Wants=$view_unit
 
 [Service]
 Type=oneshot
@@ -397,15 +422,25 @@ UNIT
 
 # Wine asks for free space hundreds of times a second while a game loads, and
 # NFS cannot cache that answer; steam-sync preloads this into games played
-# from the share. See statfs-cache.c.
+# from the share. See statfs-cache.c. Built twice: a preload only loads into
+# processes of its own word size, and 32-bit games (Need for Speed Most Wanted
+# ran at 2-5 FPS with its trailer looping forever without it, ~220 FPS with
+# it) need the 32-bit one. Launch options name both, as Steam does for its
+# overlay; the loader skips the one of the other size.
 statfs_lib=${OMARCHY_NAS_STATFS_LIB:-$HOME/.local/lib/omarchy-nas/libstatfs-cache.so}
+statfs_lib32=${OMARCHY_NAS_STATFS_LIB32:-$HOME/.local/lib/omarchy-nas/i386/libstatfs-cache.so}
+build_statfs_cache() { # dest [cc flags...]
+  local dest=$1 tmp; shift
+  tmp=$(mktemp) || die "mktemp failed"
+  cc -O2 -shared -fPIC "$@" -o "$tmp" "$component_dir/statfs-cache.c" -ldl || { rm -f -- "$tmp"; return 1; }
+  mkdir -p -- "$(dirname -- "$dest")"
+  if cmp -s -- "$tmp" "$dest"; then rm -f -- "$tmp"; else install -m 755 -- "$tmp" "$dest" && rm -f -- "$tmp" && say "Built $dest"; fi
+}
 install_statfs_cache() {
   command -v cc >/dev/null || install_packages gcc
-  local tmp
-  tmp=$(mktemp) || die "mktemp failed"
-  cc -O2 -shared -fPIC -o "$tmp" "$component_dir/statfs-cache.c" -ldl || { rm -f -- "$tmp"; die "cannot build statfs-cache.c"; }
-  mkdir -p -- "$(dirname -- "$statfs_lib")"
-  if cmp -s -- "$tmp" "$statfs_lib"; then rm -f -- "$tmp"; else install -m 755 -- "$tmp" "$statfs_lib" && rm -f -- "$tmp" && say "Built $statfs_lib"; fi
+  build_statfs_cache "$statfs_lib" || die "cannot build statfs-cache.c"
+  install_packages lib32-glibc lib32-gcc-libs
+  build_statfs_cache "$statfs_lib32" -m32 || say "could not build the 32-bit free-space cache (is multilib enabled?)"
 }
 
 # The desktop exports its Steam setup into the share; the laptop pulls it when
@@ -523,28 +558,37 @@ RequiresMountsFor=$cache_dir
 EOF
 
   # On demand, at the desktop's paths, so its shortcuts and configs work here.
-  # hard: a dropped Wi-Fi link pauses the game instead of corrupting files.
-  # proto=tcp keeps it on IPv4, the only family the desktop's firewall opens.
+  # NFSv3, not v4: Wine reads two extended attributes on every file it looks
+  # at (DOSATTRIB, WINEREPARSE), and v4.2 sends each to the desktop, uncached
+  # when the file has none: 190k round trips in one session, minutes of black
+  # screen in Forza Horizon 5. v4.1 drops those but still sends an OPEN and a
+  # CLOSE for every file; v3 has neither, so once attributes and permissions
+  # are cached (omarchy-nas-prewarm) a game opens its files with no network
+  # traffic at all: 3,000 of FH5's files in 0.03 s instead of 27 s.
+  # actimeo=3600 + nocto: game files change only when Steam updates them on
+  # the desktop, and one machine plays at a time, so attributes are trusted
+  # for an hour; omarchy-nas-prewarm refreshes them when a game's build changes.
+  # local_lock=all: locks stay on the laptop (v3 locking would need lockd and
+  # statd through the firewall, for files only one machine uses at a time).
+  # hard: a dropped Wi-Fi link pauses the game instead of corrupting files;
+  # timeo=50 retries a lost request after 5 s instead of 15.
+  # nconnect=4: four TCP connections, so one lost Wi-Fi packet does not stall
+  # every read behind it. port/mountport: no rpcbind lookup, so the desktop's
+  # firewall only opens 2049 and 20048.
   for share in "${nas_shares[@]}"; do
     path=$nas_root/$share
     name=$(mount_unit_name "$path" "")
-    # Games stat the same files over and over while loading (MK1: ~160 a
-    # second), and each check is a round trip to the desktop. Game files
-    # rarely change and one machine plays at a time, so keep attributes for a
-    # minute or more and skip the re-check on every open (nocto).
-    # nconnect=4: four TCP connections, so one lost Wi-Fi packet does not stall
-    # every read behind it.
     put "$unit_dir/$name.mount" 644 <<EOF
 [Unit]
 Description=Desktop games disk: $share
-Wants=network-online.target
+Wants=network-online.target $lease_unit
 After=network-online.target cachefilesd.service
 
 [Mount]
 What=$nas_server:$path
 Where=$path
-Type=nfs4
-Options=nfsvers=4.2,proto=tcp,nconnect=4,hard,timeo=150,retrans=3,noatime,nocto,acregmin=60,acregmax=600,acdirmin=60,acdirmax=600,fsc,_netdev,x-gvfs-show,x-gvfs-name=$share,x-gvfs-icon=drive-harddisk
+Type=nfs
+Options=nfsvers=3,proto=tcp,port=2049,mountport=20048,mountproto=tcp,nconnect=4,hard,timeo=50,retrans=3,noatime,nocto,actimeo=3600,local_lock=all,fsc,_netdev,x-gvfs-show,x-gvfs-name=$share,x-gvfs-icon=drive-harddisk
 TimeoutSec=20
 EOF
     put "$unit_dir/$name.automount" 644 <<EOF
@@ -559,9 +603,58 @@ TimeoutIdleSec=15min
 WantedBy=remote-fs.target
 EOF
   done
+  # NFSv3 keeps no lease, and the desktop's sleep guard counts NFSv4 leases
+  # to know the laptop is using a share. This small read-only v4.1 mount
+  # holds one for as long as a share is mounted. omarchy-nas-prewarm also
+  # reads Steam's manifests through it: it caches attributes for seconds,
+  # not an hour, so a game updated on the desktop shows here right away.
+  put "$unit_dir/$lease_unit" 644 <<EOF
+[Unit]
+Description=Hold an NFSv4 lease on the desktop while its games are mounted
+Wants=network-online.target
+After=network-online.target
+StopWhenUnneeded=yes
+
+[Mount]
+What=$nas_server:$nas_root/SteamLibrary
+Where=$lease_dir
+Type=nfs4
+Options=nfsvers=4.1,proto=tcp,ro,soft,timeo=50,retrans=2,noatime,_netdev
+TimeoutSec=20
+EOF
+  # MediaTek MT7921/MT7922 cards also obey a country table in their firmware
+  # (CLC). It held the laptop to 80 MHz on a channel the router and the
+  # desktop use at 160 MHz. Without it the kernel's regulatory rules apply
+  # and the card links at 160 MHz: reads from the share went from 50-55 MB/s
+  # to ~70 MB/s. Applied on the next driver load, so install never drops Wi-Fi.
+  if [[ -d $mt7921_dir ]]; then
+    put "$wifi_conf" 644 <<<"options mt7921_common disable_clc=1"
+    [[ $(cat "$mt7921_dir/parameters/disable_clc" 2>/dev/null) == Y ]] \
+      || say "Wi-Fi links at 160 MHz after a reboot"
+  fi
+  # Keep file metadata over file data when memory fills. A song scan that
+  # read 22 GB from the share evicted 190k of YARG's 510k cached entries, and
+  # each one costs a round trip to fetch again, while dropped data comes back
+  # from FS-Cache on the SSD. The default (100) weighs both the same.
+  put "$sysctl_conf" 644 <<EOF
+# Managed by omarchy-gaming-setup components/nas: keep the games share's
+# metadata (one Wi-Fi round trip each to refetch) over page cache (FS-Cache).
+vm.vfs_cache_pressure = $vfs_cache_pressure
+EOF
+  [[ -n $rootfs ]] || as_root sysctl -q --load "$sysctl_conf" || say "could not apply $sysctl_conf"
   install_local_tools
   [[ $local_prefixes == true ]] && install_local_prefixes
+  put "$bin_dir/omarchy-nas-prewarm" 755 <"$component_dir/omarchy-nas-prewarm"
+  put "$bin_dir/omarchy-nas-bench" 755 <"$component_dir/omarchy-nas-bench"
   as_root "$systemctl_cmd" daemon-reload
+  # A user service, not root: the kernel ignores cached permission answers
+  # for a process that logged in after they were cached, so the prewarm must
+  # share the login of the session Steam runs in (see omarchy-nas-prewarm).
+  mkdir -p -- "$user_unit_dir" && cp -- "$component_dir/omarchy-nas-prewarm.service" "$user_unit_dir/" \
+    || die "cannot write $user_unit_dir/omarchy-nas-prewarm.service"
+  "$systemctl_cmd" --user daemon-reload || true
+  "$systemctl_cmd" --user enable omarchy-nas-prewarm.service >/dev/null 2>&1
+  "$systemctl_cmd" --user restart omarchy-nas-prewarm.service || say "omarchy-nas-prewarm did not start; see journalctl --user -u omarchy-nas-prewarm"
   enable_now "$(mount_unit_name "$cache_dir" .mount)" cachefilesd.service
   for share in "${nas_shares[@]}"; do
     enable_now "$(mount_unit_name "$nas_root/$share" .automount)"
@@ -617,7 +710,18 @@ check_client() {
       && ok "game prefixes run from the laptop and sync to the desktop" \
       || fail "omarchy-nas-prefixes service or its sync timer is not set up"
   fi
+  same "$component_dir/omarchy-nas-prewarm" "$bin_dir/omarchy-nas-prewarm" \
+    && "$systemctl_cmd" --user is-active --quiet omarchy-nas-prewarm.service \
+    && ok "games' file metadata prewarmed as they start" || fail "omarchy-nas-prewarm missing, outdated or not running"
+  if [[ -d $mt7921_dir ]]; then
+    [[ $(cat "$mt7921_dir/parameters/disable_clc" 2>/dev/null) == Y ]] \
+      && ok "Wi-Fi card free to link at 160 MHz" || fail "Wi-Fi card on its firmware country table (run install, then reboot)"
+  fi
+  [[ $(cat "${rootfs:-}/proc/sys/vm/vfs_cache_pressure" 2>/dev/null) == "$vfs_cache_pressure" ]] \
+    && ok "file metadata kept over file data (vfs_cache_pressure $vfs_cache_pressure)" \
+    || fail "vm.vfs_cache_pressure is not $vfs_cache_pressure (run install)"
   [[ -f $statfs_lib ]] && ok "free-space cache built ($statfs_lib)" || fail "free-space cache missing (run install)"
+  [[ -f $statfs_lib32 ]] && ok "32-bit free-space cache built ($statfs_lib32)" || fail "32-bit free-space cache missing (run install)"
   check_bar_plugin
   check_steam_sync pull
   [[ $(readlink -- "$home_link") == "$nas_root" ]] && grep -q "^file://$home_link " "$bookmarks_file" 2>/dev/null \
@@ -647,8 +751,8 @@ case "$role:$action" in
     say "$key"
     ;;
   server:dry-run)
-    say "Install nfs-utils and netdata; export ${nas_shares[*]} under $nas_root to $nas_client (NFSv4 only)"
-    say "Open TCP 2049 and 19999 to $nas_lan in ufw; block sleep while the laptop has a share mounted"
+    say "Install nfs-utils and netdata; export ${nas_shares[*]} under $nas_root to $nas_client (NFSv3 for games, mountd on 20048)"
+    say "Open TCP 2049, 20048 and 19999 to $nas_lan in ufw; block sleep while the laptop has a share mounted"
     say "Netdata: local only (no Cloud), accepts the laptop's stream"
     say "Export the Steam setup (games, Proton choices, launch options, shortcuts) into the share every 5 min"
     ;;
@@ -665,14 +769,22 @@ case "$role:$action" in
   client:check) check_client ;;
   client:dry-run)
     say "Install nfs-utils, netdata and cachefilesd (AUR); create a ${cache_gb}G cache image"
-    say "Mount ${nas_shares[*]} from $nas_server on demand at $nas_root (NFSv4.2, hard, fsc)"
+    say "Mount ${nas_shares[*]} from $nas_server on demand at $nas_root (NFSv3, hard, fsc, attributes cached 1 h; a v4.1 lease mount for the sleep guard)"
+    say "Prewarm each game's file metadata as it starts (omarchy-nas-prewarm)"
+    say "Keep file metadata over file data in memory (vm.vfs_cache_pressure=$vfs_cache_pressure)"
+    [[ -d $mt7921_dir ]] && say "Let the MediaTek Wi-Fi card link at 160 MHz (mt7921_common disable_clc=1, next boot)"
     say "Netdata streams to $nas_server"
     say "Pull the desktop's Steam setup when it changes (new games, shortcuts, launch options), every 5 min"
     ;;
   client:uninstall)
     as_root "$systemctl_cmd" disable --now omarchy-nas-prefixes-sync.timer omarchy-nas-prefixes.service 2>/dev/null
+    "$systemctl_cmd" --user disable --now omarchy-nas-prewarm.service 2>/dev/null
+    rm -f -- "$user_unit_dir/omarchy-nas-prewarm.service"
+    as_root rm -f -- "$bin_dir/omarchy-nas-prewarm" "$bin_dir/omarchy-nas-bench"
     "$systemctl_cmd" --user disable --now omarchy-nas-steam-pull.timer 2>/dev/null
     rm -f -- "$user_unit_dir/omarchy-nas-steam-pull.service" "$user_unit_dir/omarchy-nas-steam-pull.timer"
+    as_root "$systemctl_cmd" stop "$(mount_unit_name /run/omarchy-nas/compatdata .mount)" 2>/dev/null
+    as_root rm -f -- "$unit_dir/$(mount_unit_name /run/omarchy-nas/compatdata .mount)"
     as_root rm -f -- "$bin_dir/omarchy-nas-prefixes" "$unit_dir/omarchy-nas-prefixes.service" \
       "$unit_dir/omarchy-nas-prefixes-sync.service" "$unit_dir/omarchy-nas-prefixes-sync.timer"
     for share in "${nas_shares[@]}"; do
@@ -681,6 +793,8 @@ case "$role:$action" in
       as_root "$systemctl_cmd" stop "$name.mount" 2>/dev/null
       as_root rm -f -- "$unit_dir/$name.automount" "$unit_dir/$name.mount"
     done
+    as_root "$systemctl_cmd" stop "$lease_unit" 2>/dev/null
+    as_root rm -f -- "$unit_dir/$lease_unit" "$wifi_conf" "$sysctl_conf"
     as_root "$systemctl_cmd" daemon-reload
     say "Shares unmounted and removed. The cache image stays at ${cache_image#"$rootfs"}"
     ;;
