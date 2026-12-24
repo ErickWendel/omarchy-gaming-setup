@@ -33,6 +33,10 @@ class GameConfig:
     height_pattern: str
     width_template: str
     height_template: str
+    # More files inside the prefix that hold the same two settings.
+    other_paths: tuple[str, ...] = ()
+    # A non-Steam shortcut: its launch options are in shortcuts.vdf.
+    shortcut: bool = False
 
 
 GAMES = {
@@ -60,6 +64,22 @@ GAMES = {
         height_pattern=r'("name": "Resolution",[^}]*?"value": "\d+x)\d+(?=")',
         width_template=r"\g<1>{}",
         height_template=r"\g<1>{}",
+    ),
+    # FIFA 23 starts through FIFA Mod Manager, whose profile has its own
+    # resolution and is written into fifasetup.ini at launch, so all three
+    # files change. d: is the shared Games folder in this prefix.
+    "2610707543": GameConfig(
+        name="FIFA 23",
+        prefix_path="dosdevices/d:/FIFA Mod Manager/FIFA Mod Manager.json",
+        other_paths=(
+            "drive_c/users/steamuser/Documents/FIFA 23/fifasetup.ini",
+            "drive_c/users/steamuser/Documents/FIFA 23/settings/overrideAutodetect.lua",
+        ),
+        width_pattern=r'(?i)(\bResolutionWidth"?\s*[:=]\s*)\d+',
+        height_pattern=r'(?i)(\bResolutionHeight"?\s*[:=]\s*)\d+',
+        width_template=r"\g<1>{}",
+        height_template=r"\g<1>{}",
+        shortcut=True,
     ),
 }
 
@@ -115,26 +135,36 @@ def update_config(path: Path, game: GameConfig, width: int, height: int) -> bool
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     with os.fdopen(fd, "wb") as stream:
         stream.write(updated.encode("utf-8"))
+    os.chmod(temporary, path.stat().st_mode & 0o777)  # mkstemp's is 0600
     os.replace(temporary, path)
     return True
 
 
 def sync(environ=os.environ) -> None:
+    compat = environ.get("STEAM_COMPAT_DATA_PATH")
     appid = environ.get("SteamAppId", "")
+    if appid not in GAMES and compat:
+        appid = Path(compat).name  # Steam sets SteamAppId=0 for shortcuts
     game = GAMES.get(appid)
     if game is None:
         log(f"no resolution mapping for app {appid or 'unknown'}; launching unchanged")
         return
-    compat = environ.get("STEAM_COMPAT_DATA_PATH")
     if not compat:
         raise RuntimeError("STEAM_COMPAT_DATA_PATH is not set (not a Proton launch?)")
-    path = Path(compat, "pfx", game.prefix_path)
-    if not path.is_file():
-        log(f"{game.name}: no saved settings yet at {path}; launching unchanged")
+    paths = [Path(compat, "pfx", p) for p in (game.prefix_path, *game.other_paths)]
+    found = [path for path in paths if path.is_file()]
+    if not found:
+        log(f"{game.name}: no saved settings yet at {paths[0]}; launching unchanged")
         return
 
     width, height = focused_monitor_size(read_monitors())
-    if update_config(path, game, width, height):
+    changed = False
+    for path in found:
+        try:
+            changed |= update_config(path, game, width, height)
+        except (OSError, ValueError) as error:  # The other files still count.
+            log(f"{game.name}: {path.name} left as it was: {error}")
+    if changed:
         log(f"{game.name}: resolution set to {width}x{height}")
     else:
         log(f"{game.name}: resolution already {width}x{height}")
