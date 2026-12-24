@@ -272,6 +272,46 @@ omarchy-nas-bench replay /wdblack_4TB/SteamLibrary/steamapps/common/ForzaHorizon
 omarchy-nas-bench watch 240                                   # while a game loads
 ```
 
+## A fixed address for the share
+
+FS-Cache files everything under the server's **IP address**; it never sees the
+hostname. When DHCP moved the desktop from .89 to .103, the 54 GB cached until
+then was orphaned and every game loaded cold again. mDNS also answered with the
+desktop's Wi-Fi address while both machines were on a cable.
+
+So the share has its own pair of addresses, `nas.link` in `config/machine.json`
+(10.77.0.1 desktop, 10.77.0.2 laptop), on top of whatever the router gives.
+`omarchy-nas-link`, a NetworkManager dispatcher script on both, keeps the
+address on the connected cable, else on Wi-Fi. The laptop mounts from
+`omarchy-games` (`nas.server`), a name `install` writes to `/etc/hosts`. No
+router setting is involved, so a new router or network changes nothing, as long
+as both machines are on the same LAN.
+
+Tested 2026-12-24: disconnecting the desktop's cable in the middle of a read
+paused it for 0.3 s; it carried on over Wi-Fi and went back to the cable.
+
+### Cable against Wi-Fi
+
+Measured on 2026-12-24 without FS-Cache, both machines on the same link, two
+runs each. The desktop's cable goes through a mesh or powerline unit, and its
+hop to the router takes 3.7 ms (the laptop's takes 1.1 ms).
+
+| | Wi-Fi | Cable |
+|---|---|---|
+| 1 MB reads in order, 8 at once | 59-65 MB/s | 111 MB/s |
+| 64 KB random reads, 8 at once | 39 MB/s | 78 MB/s |
+| 64 KB random reads, one at a time | 12 MB/s | 16-17 MB/s |
+| Opening 1,000 files, nothing cached | 14.6 s | 8.1 s |
+
+Seconds from the game's process starting to its title screen (screenshots every
+2 s). Steam's own steps before that took 12-39 s and do not depend on the link:
+
+| | Wi-Fi | Cable | Played before (FS-Cache) |
+|---|---|---|---|
+| Cyberpunk 2077 | 72, 72 | 49, 49 | 37 |
+| Forza Horizon 5 | 65, 63 | 53, 52 | 48 |
+| Mortal Kombat 1 | 108, 112 | 80, 94 | 64 |
+
 ## Emulator saves
 
 Both machines play the same saves, straight from `/wdblack_4TB/Emulation`.
@@ -381,7 +421,8 @@ sent back.
 - Proton prefixes (`compatdata`) are shared, so saves and settings follow you.
   DXVK/VKD3D shader caches are keyed per GPU, so the 5070 and 5080 keep their own.
 - Laptop only, home LAN only. There is no DHCP reservation, so ufw allows the
-  whole `/24` and the NFS exports allow only the laptop's mDNS address.
+  whole `/24` and the NFS exports allow only the laptop's fixed address and its
+  mDNS one.
 - Netdata is local only: not claimed, no Cloud link, no anonymous statistics
   (`check` reads `/api/v1/aclk`). Netdata 2.x still reports Cloud as
   "available" even with `cloud.d/cloud.conf` disabled.
