@@ -214,7 +214,7 @@ class Offline(unittest.TestCase):
 
     def test_running_emulators_are_seen_however_they_started(self):
         m = load("omarchy-nas-offline")
-        for pid, (args, comm) in enumerate([(b"/tmp/x/usr/bin/pcsx2-qt\0-batch", "pcsx2-qt"), (b"ld.so\0x", "rpcs3"), (b"vim\0", "vim")]):
+        for pid, (args, comm) in enumerate([(b"/run/omarchy-pcsx2-tmp/x/AppRun\0-batch", "AppRun"), (b"ld.so\0x", "rpcs3"), (b"vim\0", "vim")]):
             proc = self.dir / f"proc/{pid}"
             proc.mkdir(parents=True)
             (proc / "cmdline").write_bytes(args)

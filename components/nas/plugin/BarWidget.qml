@@ -75,7 +75,7 @@ BarWidget {
   function size(bytes) {
     var b = Number(bytes || 0)
     if (b >= 1073741824) return strings.t("unit.gb").arg(Commons.I18n.formatNumber(b / 1073741824, b < 10737418240 ? 1 : 0))
-    return strings.t("unit.mb").arg(Commons.I18n.formatNumber(b / 1048576, 0))
+    return strings.t("unit.mb").arg(Commons.I18n.formatNumber(b / 1048576, b < 10485760 ? 1 : 0))
   }
   // What to show for the running copy: its speed and, once known, the time left.
   function pace(job) {

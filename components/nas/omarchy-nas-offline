@@ -186,7 +186,7 @@ def running_apps(proc="/proc"):
                     args = f.read().split(b"\0")
             except OSError:
                 continue
-            names = os.path.basename(args[0]).decode(errors="replace").lower()
+            names = args[0].decode(errors="replace").lower()  # the path too: an AppImage runs as "AppRun"
             try:
                 with open(f"{proc}/{pid}/comm", errors="replace") as f:
                     names += " " + f.read().lower()
