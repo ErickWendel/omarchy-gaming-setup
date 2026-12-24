@@ -221,10 +221,23 @@ prefixes start
 grep -qxF "$lib/compatdata/100" "$marks" || fail "conflicting prefix not playable on the laptop"
 prefixes stop
 rm "$pf/state/100.conflict"
+# First played in travel mode: the prefix exists only on the laptop.
+mkdir -p "$pf/local/"{300,400,500}/pfx "$desk/400/pfx"; echo new >"$pf/local/300/pfx/save.dat"
+for id in 300 400 500; do : >"$pf/local/$id/pfx/user.reg"; : >"$lib/appmanifest_$id.acf"; done
+echo pc >"$desk/400/pfx/save.dat"; : >"$desk/400/pfx/user.reg"; echo trip >"$pf/local/400/pfx/save.dat"
+: >"$pf/state/500.synced"   # synced before and gone from the desktop: deleted there
+prefixes start
+[[ $(cat "$desk/300/pfx/save.dat") == new && -e $pf/state/300.synced ]] || fail "prefix made on a trip did not reach the desktop"
+grep -qxF "$lib/compatdata/300" "$marks" || fail "prefix made on a trip not bound at home"
+prefixes sync
+[[ -e $pf/state/400.conflict && $(cat "$pf/local/400/pfx/save.dat") == trip && $(cat "$desk/400/pfx/save.dat") == pc ]] \
+  || fail "two first prefixes were merged"
+[[ ! -e $desk/500 && -z $(find "$desk" -name '*.new') ]] || fail "a deleted prefix came back, or a part was left"
+prefixes stop
 
 # ---- offline games: real bind mounts, in a mount namespace of its own
 ns="$root/ns"; apps=SteamLibrary/steamapps
-mkdir -p "$ns/games/$apps/common/Ten" "$ns/games/$apps/"{compatdata,shadercache} "$ns/games/Games/Mod" "$ns/games/Emulation" \
+mkdir -p "$ns/games/$apps/common/"{Ten,Runtime} "$ns/games/$apps/"{compatdata,shadercache} "$ns/games/Games/Mod" "$ns/games/Emulation" \
   "$ns/data/offline/$apps/common/"{Ten,Runtime} "$ns/data/offline/$apps/"{compatdata,shadercache} "$ns/data/offline/Games/Mod" \
   "$ns/data/compatdata/10" "$ns/data/shadercache" "$ns/data/steam-tools/Runtime" "$ns/state" "$ns/secret"
 echo pc >"$ns/games/$apps/common/Ten/f"; echo laptop >"$ns/data/offline/$apps/common/Ten/f"
@@ -241,8 +254,10 @@ printf '%s\n' "$apps/common/Ten" Games/Link Games/../../secret /etc Games >"$ns/
 "\$h" binds; is $apps/common/Ten/f laptop bound; is Games/Mod/f pc "not listed"
 ! grep -qE "$ns/(secret|games/Games/Link)" /proc/self/mountinfo || { echo "a link or an outside path was mounted"; exit 1; }
 "\$h" binds; [[ \$(grep -c "common/Ten " /proc/self/mountinfo) == 1 ]] || { echo "bound twice"; exit 1; }
-: >"$ns/state/binds"; "\$h" binds; is $apps/common/Ten/f pc unbound
-"\$h" travel-on; [[ -e $ns/run-flag/travel ]] || { echo "no travel flag"; exit 1; }
+mount --bind "$ns/data/steam-tools/Runtime" "$ns/games/$apps/common/Runtime"
+: >"$ns/state/binds"; "\$h" binds; is $apps/common/Runtime/f tool "at home"; is $apps/common/Ten/f pc unbound
+umount "$ns/games/$apps/common/Runtime"
+"\$h" travel-on; ! grep -q " $ns/data/offline/" <(cut -d" " -f5- /proc/self/mountinfo | sed 's/^/ /') || { echo "mounts leak into the store"; exit 1; }; [[ -e $ns/run-flag/travel ]] || { echo "no travel flag"; exit 1; }
 is $apps/common/Ten/f laptop travel; is Games/Mod/f laptop travel; is $apps/compatdata/10/f save travel; is $apps/common/Runtime/f tool travel
 "\$h" travel-off; [[ ! -e $ns/run-flag/travel ]] || { echo "travel flag left behind"; exit 1; }
 is $apps/common/Ten/f pc home; is Games/Mod/f pc home

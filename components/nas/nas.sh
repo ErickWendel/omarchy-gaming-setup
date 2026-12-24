@@ -502,6 +502,8 @@ After=omarchy-nas-prefixes.service
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
+# Stopped halfway when the share goes; "prefixes stop" uploads the rest.
+SuccessExitStatus=SIGTERM
 ExecStart=/usr/local/bin/omarchy-nas-prefixes sync
 UNIT
   put "$unit_dir/omarchy-nas-prefixes-sync.timer" 644 <<UNIT

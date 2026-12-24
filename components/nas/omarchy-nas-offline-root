@@ -88,7 +88,9 @@ def bind(src, dst):
         if os.path.realpath(path) != path or not os.path.isdir(path):
             say(f"skipping {path}: not a plain folder")
             return
-    subprocess.run(["mount", "--bind", "--", src, dst], check=True)
+    # private: a mount inside dst must not show up inside src as well, where
+    # the user's service copies and deletes.
+    subprocess.run(["mount", "--bind", "--make-private", "--", src, dst], check=True)
 
 
 def reachable():
@@ -166,7 +168,9 @@ def binds():
     want = wanted_binds()
     have = {p[len(ROOT) + 1:] for p, t in mounts() if t not in ("nfs", "nfs4", "autofs")
             and re.fullmatch(rf"{re.escape(ROOT)}/(Games|Launchers|{APPS}/common)/[^/]+", p)}
-    ours = {h for h in have if os.path.isdir(f"{STORE}/{h}")}
+    # Travel mode leaves empty folders for the Steam runtimes in the store;
+    # their mounts here are nas.sh's.
+    ours = {h for h in have if os.path.isdir(f"{STORE}/{h}") and not os.path.isdir(f"{DATA}/steam-tools/{os.path.basename(h)}")}
     for name in sorted(ours - want):
         detach(f"{ROOT}/{name}")
         say(f"{name}: from the desktop")

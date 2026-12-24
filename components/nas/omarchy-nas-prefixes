@@ -79,7 +79,7 @@ hold() {
   say "$1: played on both PCs; waiting for a choice in the Games share widget"
 }
 
-mark() { run_user touch -- "$state/$1.synced.new"; }
+mark() { run_user mkdir -p -- "$state"; run_user touch -- "$state/$1.synced.new"; }
 commit() { run_user mv -f -- "$state/$1.synced.new" "$state/$1.synced"; }
 
 pull() {
@@ -90,6 +90,22 @@ pull() {
 push() {
   mark "$1"
   copy "$local_dir/$1" "$shared/$1" && commit "$1" && say "$1: uploaded to the desktop"
+}
+
+# A game first played in travel mode has its prefix, saves included, only here.
+# One synced before and gone from the desktop was deleted there: left alone.
+send_new() {
+  local dir id
+  for dir in "$local_dir"/*/; do
+    id=$(basename -- "$dir")
+    [[ $id =~ ^[0-9]+$ && -d $dir/pfx && -f $library/appmanifest_$id.acf ]] || continue
+    [[ ! -e $shared/$id && ! -e $state/$id.synced ]] || continue
+    running "$id" && continue
+    mark "$id"
+    # Under another name until complete, or a broken upload would look synced.
+    copy "$local_dir/$id" "$shared/$id.new" && run_user mv -T -- "$shared/$id.new" "$shared/$id" && commit "$id" \
+      && say "$id: first played away; its prefix is on the desktop now"
+  done
 }
 
 adopt() {
@@ -104,7 +120,9 @@ adopt() {
     copy "$library/shadercache/$id" "$shader_dir/$id.tmp" && run_user mv -- "$shader_dir/$id.tmp" "$shader_dir/$id"
   fi
   run_user mkdir -p -- "$shader_dir/$id"
-  if [[ ! -e $state/$id.synced ]]; then
+  if [[ ! -e $state/$id.synced && ! -e $state/$id.synced.new && -d $local_dir/$id/pfx ]]; then
+    hold "$id" # first played on both PCs during a trip: two prefixes, two saves
+  elif [[ ! -e $state/$id.synced ]] && ! held "$id"; then
     say "$id: copying the prefix to the laptop (once)"
     mark "$id"
     copy "$shared/$id" "$local_dir/$id" && commit "$id" || { say "$id: copy failed; left on the share"; return 1; }
@@ -125,6 +143,7 @@ start() {
   if ! "$mountpoint_cmd" -q "$shared"; then
     "$mount_cmd" --bind -- "$library/compatdata" "$shared" || { say "cannot see $library/compatdata"; exit 1; }
   fi
+  send_new
   # Several at once: small-file copies wait on round trips, not bandwidth.
   local id jobs=0
   for id in $(apps); do
@@ -139,6 +158,7 @@ sync_all() {
   "$mountpoint_cmd" -q "$shared" || exit 0
   playing && exit 0 # leave the link to the game; the next pass after it exits catches up
   local id
+  send_new
   for id in $(apps); do
     if ! bound "$id"; then
       adopt "$id"
