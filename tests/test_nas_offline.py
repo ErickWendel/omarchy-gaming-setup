@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import vdf
 
@@ -81,6 +82,16 @@ class Offline(unittest.TestCase):
         self.c.refresh_catalog()
         shown = {g["name"] for g in self.c.status()["games"]}
         self.assertEqual(shown, {"Ten", "Mod Game"})
+
+    def test_speed_and_time_left_follow_the_last_seconds(self):
+        with mock.patch.object(self.m.time, "monotonic") as clock:
+            def at(now, done, start=1):
+                clock.return_value = now
+                return self.c.pace(start, done, 1000)
+            self.assertEqual(at(0, 0), (0, None))
+            self.assertEqual(at(10, 100), (10, 90))
+            self.assertEqual([at(20 + n, 100) for n in range(0, 30, 5)][-1], (0, None))
+            self.assertEqual(at(60, 500, start=2), (0, None))
 
     def test_download_then_play_from_the_laptop(self):
         self.get("steam:10")

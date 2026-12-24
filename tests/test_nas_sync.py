@@ -159,6 +159,30 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((self.lap / "big.pak").read_text(), "x" * 100)
         self.assertEqual([p.name for p in self.lap.iterdir()], ["big.pak"])
 
+    def test_blocks_read_ahead_land_in_order(self):
+        data = bytes(range(256)) * 40 + b"tail"
+        (self.pc / "big.pak").write_bytes(data)
+        with mock.patch.object(s, "CHUNK", 100):
+            calls = []
+            self.sync(progress=calls.append)
+        self.assertEqual((self.lap / "big.pak").read_bytes(), data)
+        self.assertEqual(sum(calls), len(data))
+
+    def test_failed_read_ahead_keeps_no_file(self):
+        self.put(self.pc, "big.pak", "x" * 1000)
+        real = os.pread
+
+        def flaky(fd, length, offset):
+            if offset >= 500:
+                raise OSError(5, "I/O error")
+            return real(fd, length, offset)
+        with mock.patch.object(s, "CHUNK", 10):
+            with mock.patch("os.pread", side_effect=flaky), self.assertRaises(OSError):
+                self.sync()
+            self.assertFalse((self.lap / "big.pak").exists())
+            self.sync()
+        self.assertEqual((self.lap / "big.pak").read_text(), "x" * 1000)
+
     def test_target_changed_after_the_scan_is_left_alone(self):
         self.seeded()
         self.put(self.lap, "game.exe", "laptop")

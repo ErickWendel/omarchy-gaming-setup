@@ -14,8 +14,10 @@ Commands are files in a queue the service works through, one job at a time.
 See components/nas/README.md, "Games on a trip". Root work (mounts, cache
 space) is done by omarchy-nas-offline-root through three systemd units.
 """
+import collections
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -50,6 +52,7 @@ PC_FRESH = 180               # seconds a desktop heartbeat counts for
 AWAY_AFTER = 30              # on another network
 NO_NETWORK_AFTER = 180       # with no network at all (a router restarting is not a trip)
 RESCAN = 600
+PACE_WINDOW = 20             # seconds the shown speed and time left look back
 # Steam's StateFlags that leave the files whole: installed (4), update known but
 # not started (2) and a few harmless ones. Any other bit: files are changing.
 WHOLE = 4 | 2 | 8 | 16 | 64
@@ -1123,6 +1126,7 @@ class Client:
                     self.soon_since = 0
 
     paused_for_game = None
+    paced, samples = None, ()
     pc_off = False
     catalog_time = -3600
 
@@ -1131,6 +1135,18 @@ class Client:
         save(f"{self.hub}/laptop.json", {"time": time.time(), "games": [
             {"appid": g["appid"], "name": g["name"], "state": g["state"], "size": g["size"]}
             for g in self.games.values() if g["kind"] != "tool"]})
+
+    def pace(self, start, done, total):
+        """Bytes a second lately, and the seconds left at that speed (None: unknown)."""
+        now = time.monotonic()
+        if self.paced != start:
+            self.paced, self.samples = start, collections.deque()
+        self.samples.append((now, done))
+        while now - self.samples[0][0] > PACE_WINDOW and len(self.samples) > 2:
+            self.samples.popleft()
+        then, before = self.samples[0]
+        rate = int((done - before) / (now - then)) if now - then >= 3 else 0
+        return rate, math.ceil(max(0, total - done) / rate) if rate else None
 
     def status(self):
         with self.lock:
@@ -1153,8 +1169,7 @@ class Client:
             free, cache = self.disk()
             job = dict(self.job) if self.job else None
         if job:
-            spent = max(1, time.time() - job.pop("start"))
-            job["rate"] = int(job["done"] / spent)
+            job["rate"], job["eta"] = self.pace(job.pop("start"), job["done"], job["total"])
         return {"time": time.time(), "mode": self.mode["mode"], "reachable": self.reachable, "pc_off": self.pc_off,
                 "switching": self.switching,
                 "available": max(0, free + cache - KEEP_FREE), "job": job, "games": games}

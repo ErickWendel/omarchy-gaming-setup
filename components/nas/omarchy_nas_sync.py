@@ -22,9 +22,12 @@ import json
 import os
 import stat
 import tempfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 PART = ".omarchy-nas-part-"
 CHUNK = 4 * 1024 * 1024
+AHEAD = 8  # reads in flight: one at a time leaves the network idle while the disk writes
 FICLONE = 0x40049409
 # Written by the games on every run and useless on the other machine.
 IGNORE = ("*.log", "*.dxvk-cache", "*.tmp", "*.dmp", "crash_logs/*", "*/crash_logs/*", PART + "*", "*/" + PART + "*")
@@ -226,6 +229,35 @@ def safe_join(top, rel):
     return path
 
 
+def read_block(fd, offset, length):
+    parts = []
+    while length:
+        part = os.pread(fd, length, offset)
+        if not part:
+            break
+        parts.append(part)
+        offset += len(part)
+        length -= len(part)
+    return b"".join(parts)
+
+
+def read_ahead(fd, start, end):
+    """The file's blocks in order, the next AHEAD of them already on their way."""
+    if end - start <= CHUNK:
+        yield read_block(fd, start, end - start)
+        return
+    pool, waiting = ThreadPoolExecutor(AHEAD), deque()
+    try:
+        for offset in range(start, end, CHUNK):
+            waiting.append(pool.submit(read_block, fd, offset, min(CHUNK, end - offset)))
+            if len(waiting) == AHEAD:
+                yield waiting.popleft().result()
+        while waiting:
+            yield waiting.popleft().result()
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def copy_file(src, dst, want_src, want_dst, backup=None, progress=lambda n: None, stop=lambda: False, twin=None):
     """Copy src over dst and return dst's new [size, mtime], or None when
     either side is no longer what the plan saw. An interrupted copy resumes.
@@ -246,15 +278,17 @@ def copy_file(src, dst, want_src, want_dst, backup=None, progress=lambda n: None
         done = 0
     progress(0 if cloned else done)
     with open(src, "rb") as fs, open(part, "ab") as fd:
-        fs.seek(done)
-        while True:
-            if stop():
-                raise Cancelled()
-            block = fs.read(CHUNK)
-            if not block:
-                break
-            fd.write(block)
-            progress(len(block))
+        if stop():
+            raise Cancelled()
+        blocks = read_ahead(fs.fileno(), done, want_src[0])
+        try:
+            for block in blocks:
+                fd.write(block)
+                progress(len(block))
+                if stop():
+                    raise Cancelled()
+        finally:
+            blocks.close()  # no read may outlive the open file
         fd.flush()
         os.fsync(fd.fileno())
     if file_stat(src) != want_src or os.path.getsize(part) != want_src[0]:

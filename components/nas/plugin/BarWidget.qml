@@ -66,6 +66,15 @@ BarWidget {
     if (b >= 1073741824) return strings.t("unit.gb").arg(Commons.I18n.formatNumber(b / 1073741824, b < 10737418240 ? 1 : 0))
     return strings.t("unit.mb").arg(Commons.I18n.formatNumber(b / 1048576, 0))
   }
+  // What to show for the running copy: its speed and, once known, the time left.
+  function pace(job) {
+    if (job.eta === undefined || job.eta === null) return speed(job.rate)
+    var minutes = Math.ceil(job.eta / 60)
+    var left = job.eta < 60 ? strings.t("eta.soon")
+      : minutes < 60 ? strings.t("eta.minutes").arg(minutes)
+      : strings.t("eta.hours").arg(Math.floor(minutes / 60)).arg(minutes % 60)
+    return speed(job.rate) + ", " + left
+  }
   function when(seconds) { return seconds ? Qt.formatDateTime(new Date(seconds * 1000), "d MMM hh:mm") : "?" }
 
   // Detail rows shared by the tooltip and the popup card.
@@ -307,7 +316,7 @@ BarWidget {
         width: parent.width
         visible: root.job !== null
         text: root.job ? strings.t(root.job.download ? "job.download" : "job.sync").arg(root.job.name)
-          .arg(root.size(root.job.done)).arg(root.size(root.job.total)).arg(root.speed(root.job.rate)) : ""
+          .arg(root.size(root.job.done)).arg(root.size(root.job.total)).arg(root.pace(root.job)) : ""
       }
       Rectangle {
         width: parent.width
