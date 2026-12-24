@@ -52,7 +52,9 @@ BarWidget {
   readonly property bool manages: info.role === "client" && offline !== null
   // Everything but Travel mode and Cancel needs the desktop.
   readonly property bool atHome: manages && offline.reachable === true && offline.mode === "home"
-  readonly property var games: manages ? (offline.games || []) : []
+  // Away from the desktop, only what can be played: the games on the laptop.
+  readonly property var games: !manages ? []
+    : (offline.games || []).filter(function(g) { return offline.mode !== "travel" || g.ready })
   readonly property var job: manages ? (offline.job || null) : null
   property string confirming: ""
   onPopupOpenChanged: { confirming = ""; search.text = "" }

@@ -361,6 +361,8 @@ RetroArch, per save folder for RPCS3, all together for Ryujinx. Games, BIOS,
 scripts and textures are only copied from the desktop, never back. `.cue`, `.m3u`
 and `.gdi` games are not listed, because they need files only they name.
 
+In Travel mode the list has only the games on the laptop.
+
 **Several at once.** Games clicked while another downloads show as scheduled
 and follow one at a time, in the order they were clicked.
 
