@@ -28,6 +28,10 @@ netdata_dir=$rootfs/etc/netdata
 netdata_cloud=$rootfs/var/lib/netdata/cloud.d/cloud.conf
 nfs_conf=$rootfs/etc/nfs.conf.d/omarchy-nas.conf
 exports_file=$rootfs/etc/exports.d/omarchy-nas.exports
+link_exports=$rootfs/etc/exports.d/omarchy-nas-link.exports
+link_conf=$rootfs/etc/omarchy-nas-link.conf
+link_script=$rootfs/etc/NetworkManager/dispatcher.d/90-omarchy-nas-link
+hosts_file=$rootfs/etc/hosts
 status_file=$rootfs/run/omarchy-nas/status.json
 plugin_id=erickwendel.games-share
 plugin_dir=${OMARCHY_NAS_PLUGIN_DIR:-$HOME/.config/omarchy/plugins/$plugin_id}
@@ -47,6 +51,9 @@ role=$(machine_role)
 nas_server=$(machine_get nas.server)
 nas_client=$(machine_get nas.client)
 nas_lan=$(machine_get nas.lan 192.168.0.0/24)
+# Fixed addresses for the share, on top of whatever DHCP gives (see omarchy-nas-link).
+link_server=$(machine_get nas.link.server)
+link_client=$(machine_get nas.link.client)
 nas_root=$(machine_get nas.root /wdblack_4TB)
 mapfile -t nas_shares < <(machine_get nas.shares)
 cache_gb=$(machine_get nas.cache_gb 200)
@@ -219,6 +226,53 @@ stream_key() {
   [[ -r $conf_file ]] && sed -n 's/^NAS_STREAM_KEY=//p' "$conf_file"
 }
 
+# The share's own pair of addresses: each machine holds one on its active link.
+# The laptop reaches the desktop through a name in /etc/hosts (nas.server), as
+# .local names go to mDNS, which answers with the DHCP address.
+install_link() {
+  [[ -n $link_server && -n $link_client ]] || return 0
+  local own=$link_server
+  [[ $role == client ]] && own=$link_client
+  [[ ${link_server%.*} == "${link_client%.*}" ]] || die "nas.link addresses must share their first three numbers"
+  put "$link_conf" 644 <<LINK
+# Managed by omarchy-gaming-setup components/nas from config/machine.json
+LINK_ADDR=$own
+LINK_BITS=24
+LINK_NET=${link_server%.*}.0/24
+LINK
+  put "$link_script" 755 <"$component_dir/omarchy-nas-link"
+  if [[ $role == server ]]; then
+    # Its own file: omarchy-nas-allow rewrites the other one with DHCP addresses.
+    local share path
+    for share in "${nas_shares[@]}"; do
+      path=$nas_root/$share
+      say "$path $link_client(rw,sync,no_subtree_check,fsid=$(printf '%s' "$path" | cksum | awk '{ print $1 % 2147483647 + 1 }'))"
+    done | put "$link_exports" 644
+    ((skip_live)) || as_root exportfs -ra || die "exportfs -ra failed"
+    local nas_lan=$link_client
+    ufw_allow 2049 omarchy-nas-link-nfs
+    ufw_allow 20048 omarchy-nas-link-mountd
+    ufw_allow 19999 omarchy-nas-link-netdata
+  elif [[ $nas_server != *.* ]]; then
+    { [[ -r $hosts_file ]] && grep -v ' # omarchy-nas link$' "$hosts_file"
+      say "$link_server $nas_server # omarchy-nas link"
+    } | put "$hosts_file" 644
+  fi
+  ((skip_live)) || as_root "$link_script" - up || die "could not set the share address $own"
+}
+
+check_link() {
+  [[ -n $link_server && -n $link_client ]] || return 0
+  local own=$link_server
+  [[ $role == client ]] && own=$link_client
+  same "$component_dir/omarchy-nas-link" "$link_script" && grep -qx "LINK_ADDR=$own" "$link_conf" 2>/dev/null \
+    || { fail "fixed share address not installed (run install)"; return; }
+  ((skip_live)) && { ok "fixed share address $own"; return; }
+  local dev
+  dev=$(ip -o -4 addr show | awk -v a="$own/24" '$4 == a {print $2}')
+  [[ -n $dev ]] && ok "fixed share address $own on $dev" || fail "fixed share address $own is on no link"
+}
+
 # ---------------------------------------------------------------- server ----
 
 install_server() {
@@ -255,12 +309,13 @@ install_server() {
   ufw_allow 19999 omarchy-nas-netdata
 
   enable_now nfs-server.service
+  install_link
   # Fills in the exports when the laptop is on the network, and on every
   # address change after that.
   as_root "$systemctl_cmd" start omarchy-nas-allow.service || say "omarchy-nas-allow failed; see journalctl -u omarchy-nas-allow"
   enable_now omarchy-nas-allow.timer omarchy-nas-sleep-guard.service
 
-  pattern=$(lan_pattern)
+  pattern="$(lan_pattern)${link_client:+ $link_client}"
   set_ini "$netdata_dir/netdata.conf" \
     web "bind to" "*" \
     web "allow connections from" "localhost $pattern" \
@@ -302,6 +357,7 @@ check_server() {
   else
     say "INFO nas: no exports yet; they appear once $nas_client is on the network"
   fi
+  check_link
   netdata_cloud_check
   check_bar_plugin
   check_steam_sync export
@@ -555,6 +611,7 @@ install_client() {
   [[ -n $key ]] || die "set nas.netdata_stream_key in config/machine.json (on the desktop: components/nas/nas.sh stream-key)"
   install_packages nfs-utils netdata
   install_aur cachefilesd
+  install_link
   {
     say "# Managed by omarchy-gaming-setup components/nas from config/machine.json"
     say "NAS_ROLE=client"
@@ -750,6 +807,7 @@ check_client() {
   local failures=0 share path unit
   ok() { say "OK   nas: $*"; }
   fail() { say "FAIL nas: $*"; failures=$((failures + 1)); }
+  check_link
   [[ -e $cache_image ]] && ok "cache image $(du -h --apparent-size "$cache_image" | cut -f1)" || fail "no cache image (run install)"
   for unit in "$(mount_unit_name "$cache_dir" .mount)" cachefilesd.service netdata.service; do
     "$systemctl_cmd" is-active --quiet "$unit" && ok "$unit running" || fail "$unit not running"
@@ -826,7 +884,7 @@ case "$role:$action" in
     ;;
   server:uninstall)
     as_root "$systemctl_cmd" disable --now omarchy-nas-allow.timer omarchy-nas-sleep-guard.service 2>/dev/null
-    as_root rm -f -- "$exports_file" "$nfs_conf" "$bin_dir/omarchy-nas-allow" "$bin_dir/omarchy-nas-sleep-guard" \
+    as_root rm -f -- "$exports_file" "$link_exports" "$link_conf" "$link_script" "$nfs_conf" "$bin_dir/omarchy-nas-allow" "$bin_dir/omarchy-nas-sleep-guard" \
       "$unit_dir/omarchy-nas-allow.service" "$unit_dir/omarchy-nas-allow.timer" "$unit_dir/omarchy-nas-sleep-guard.service"
     as_root exportfs -ra 2>/dev/null
     "$systemctl_cmd" --user disable --now omarchy-nas-steam-export.timer 2>/dev/null
@@ -867,7 +925,8 @@ case "$role:$action" in
       as_root rm -f -- "$unit_dir/$name.automount" "$unit_dir/$name.mount"
     done
     as_root "$systemctl_cmd" stop "$lease_unit" 2>/dev/null
-    as_root rm -f -- "$unit_dir/$lease_unit" "$wifi_conf" "$sysctl_conf"
+    as_root rm -f -- "$unit_dir/$lease_unit" "$wifi_conf" "$sysctl_conf" "$link_conf" "$link_script"
+    as_root sed -i '/ # omarchy-nas link$/d' "$hosts_file"
     as_root "$systemctl_cmd" daemon-reload
     say "Shares unmounted and removed. The cache image stays at ${cache_image#"$rootfs"}"
     ;;
