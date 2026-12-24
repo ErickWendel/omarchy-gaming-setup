@@ -24,6 +24,8 @@
   "state.travel": "Modo viagem: jogando do notebook",
   "games.title": "Jogos no notebook",
   "games.space": "%1 disponíveis para downloads",
+  "games.search": "Buscar por nome ou console",
+  "games.none": "Nenhum jogo encontrado",
   "travel.label": "Modo viagem",
   "travel.off.home": "O desktop está desligado. Ative o Modo viagem para jogar os jogos baixados.",
   "game.remote": "%1, no desktop",

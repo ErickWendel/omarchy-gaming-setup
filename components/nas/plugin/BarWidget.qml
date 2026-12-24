@@ -55,7 +55,18 @@ BarWidget {
   readonly property var games: manages ? (offline.games || []) : []
   readonly property var job: manages ? (offline.job || null) : null
   property string confirming: ""
-  onPopupOpenChanged: confirming = ""
+  onPopupOpenChanged: { confirming = ""; search.text = "" }
+
+  // The games whose name or console has every word typed in the search field.
+  function folded(text) { return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() }
+  readonly property var shownGames: {
+    var words = folded(search.text).split(/\s+/).filter(function(w) { return w !== "" })
+    if (!words.length) return games
+    return games.filter(function(g) {
+      var text = folded(g.name + " " + (g.console || ""))
+      return words.every(function(w) { return text.indexOf(w) >= 0 })
+    })
+  }
 
   function act(args) {
     confirming = ""
@@ -173,7 +184,8 @@ BarWidget {
           width: parent.width
           opacity: 0.7
           font.pixelSize: Style.font.bodySmall
-          text: strings.t("game." + row.modelData.state).arg(root.size(row.modelData.size))
+          text: (row.modelData.console ? row.modelData.console + ", " : "")
+            + strings.t("game." + row.modelData.state).arg(root.size(row.modelData.size))
         }
       }
       Row {
@@ -245,124 +257,147 @@ BarWidget {
     }
   }
 
-  PopupCard {
+  // KeyboardPanel, not PopupCard: only this one can be typed in.
+  KeyboardPanel {
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
+    focusTarget: root.manages ? search : keys
     contentWidth: popup.fittedContentWidth(Style.space(root.manages ? 420 : 300))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
-    Column {
-      id: column
-      width: parent.width
-      spacing: Style.space(6)
+    PanelKeyCatcher {
+      id: keys
+      anchors.fill: parent
+      blocked: search.activeFocus
+      onCloseRequested: root.close()
 
-      Text {
-        textFormat: Text.PlainText
-        text: root.titleText
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.subtitle
-        font.bold: true
-      }
-      Text {
-        textFormat: Text.PlainText
-        text: root.stateText
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.body
-      }
-      Item {
+      Column {
+        id: column
         width: parent.width
-        height: travelSwitch.implicitHeight
-        visible: root.manages
-        Label {
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          text: strings.t(root.manages && root.offline.switching === true ? "travel.switching" : "travel.label")
-        }
-        ToggleSwitch {
-          id: travelSwitch
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          busy: root.manages && root.offline.switching === true
-          checked: root.manages && root.offline.mode === "travel"
-          onToggled: root.act(["travel", root.offline.mode === "travel" ? "off" : "on"])
-        }
-      }
-      Label {
-        width: parent.width
-        visible: root.manages && root.offline.pc_off === true
-        color: Commons.Color.urgent
-        text: strings.t("travel.off.home")
-      }
-      Repeater {
-        model: root.rows
-        delegate: Text {
-          required property string modelData
-          width: column.width
-          wrapMode: Text.Wrap
+        spacing: Style.space(6)
+
+        Text {
           textFormat: Text.PlainText
-          text: modelData
+          text: root.titleText
           color: Commons.Color.popups.text
-          opacity: 0.85
+          font.family: Style.font.family
+          font.pixelSize: Style.font.subtitle
+          font.bold: true
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: root.stateText
+          color: Commons.Color.popups.text
           font.family: Style.font.family
           font.pixelSize: Style.font.body
         }
-      }
-      Label {
-        width: parent.width
-        visible: root.job !== null
-        text: root.job ? strings.t(root.job.download ? "job.download" : "job.sync").arg(root.job.name)
-          .arg(root.size(root.job.done)).arg(root.size(root.job.total)).arg(root.pace(root.job)) : ""
-      }
-      Rectangle {
-        width: parent.width
-        height: Style.space(4)
-        radius: height / 2
-        visible: root.job !== null
-        color: Qt.alpha(Commons.Color.popups.text, 0.2)
-        Rectangle {
-          height: parent.height
-          radius: parent.radius
-          width: root.job && root.job.total > 0 ? parent.width * Math.min(1, root.job.done / root.job.total) : 0
-          color: Commons.Color.accent
-        }
-      }
-      Label {
-        visible: root.manages
-        font.bold: true
-        text: strings.t("games.title")
-      }
-      Label {
-        visible: root.manages
-        opacity: 0.7
-        font.pixelSize: Style.font.bodySmall
-        text: root.manages ? strings.t("games.space").arg(root.size(root.offline.available)) : ""
-      }
-      Flickable {
-        width: parent.width
-        height: Math.min(list.implicitHeight, Style.space(360))
-        visible: root.games.length > 0
-        contentHeight: list.implicitHeight
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        Column {
-          id: list
+        Item {
           width: parent.width
-          spacing: Style.space(10)
-          Repeater { model: root.games; delegate: GameRow {} }
+          height: travelSwitch.implicitHeight
+          visible: root.manages
+          Label {
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: strings.t(root.manages && root.offline.switching === true ? "travel.switching" : "travel.label")
+          }
+          ToggleSwitch {
+            id: travelSwitch
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            busy: root.manages && root.offline.switching === true
+            checked: root.manages && root.offline.mode === "travel"
+            onToggled: root.act(["travel", root.offline.mode === "travel" ? "off" : "on"])
+          }
         }
-      }
-      Text {
-        textFormat: Text.PlainText
-        text: strings.t("hint")
-        color: Commons.Color.popups.text
-        opacity: 0.6
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
+        Label {
+          width: parent.width
+          visible: root.manages && root.offline.pc_off === true
+          color: Commons.Color.urgent
+          text: strings.t("travel.off.home")
+        }
+        Repeater {
+          model: root.rows
+          delegate: Text {
+            required property string modelData
+            width: column.width
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            text: modelData
+            color: Commons.Color.popups.text
+            opacity: 0.85
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+          }
+        }
+        Label {
+          width: parent.width
+          visible: root.job !== null
+          text: root.job ? strings.t(root.job.download ? "job.download" : "job.sync").arg(root.job.name)
+            .arg(root.size(root.job.done)).arg(root.size(root.job.total)).arg(root.pace(root.job)) : ""
+        }
+        Rectangle {
+          width: parent.width
+          height: Style.space(4)
+          radius: height / 2
+          visible: root.job !== null
+          color: Qt.alpha(Commons.Color.popups.text, 0.2)
+          Rectangle {
+            height: parent.height
+            radius: parent.radius
+            width: root.job && root.job.total > 0 ? parent.width * Math.min(1, root.job.done / root.job.total) : 0
+            color: Commons.Color.accent
+          }
+        }
+        Label {
+          visible: root.manages
+          font.bold: true
+          text: strings.t("games.title")
+        }
+        Label {
+          visible: root.manages
+          opacity: 0.7
+          font.pixelSize: Style.font.bodySmall
+          text: root.manages ? strings.t("games.space").arg(root.size(root.offline.available)) : ""
+        }
+        TextField {
+          id: search
+          width: parent.width
+          visible: root.manages
+          foreground: Commons.Color.popups.text
+          placeholderText: strings.t("games.search")
+          onTextChanged: root.confirming = ""
+          Keys.onEscapePressed: { if (text !== "") text = ""; else root.close() }
+        }
+        Label {
+          visible: root.games.length > 0 && root.shownGames.length === 0
+          opacity: 0.7
+          text: strings.t("games.none")
+        }
+        Flickable {
+          width: parent.width
+          height: Math.min(list.implicitHeight, Style.space(360))
+          visible: root.shownGames.length > 0
+          contentHeight: list.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          Column {
+            id: list
+            width: parent.width
+            spacing: Style.space(10)
+            Repeater { model: root.shownGames; delegate: GameRow {} }
+          }
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("hint")
+          color: Commons.Color.popups.text
+          opacity: 0.6
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
       }
     }
   }

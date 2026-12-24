@@ -28,6 +28,8 @@
   "state.travel": "Travel mode: playing from the laptop",
   "games.title": "Games on the laptop",
   "games.space": "%1 available for downloads",
+  "games.search": "Search by name or console",
+  "games.none": "No game matches",
   "travel.label": "Travel mode",
   "travel.off.home": "The desktop is off. Turn on Travel mode to play your downloaded games.",
   "game.remote": "%1, on the desktop",

@@ -86,6 +86,23 @@ def scan(top, patterns=IGNORE):
     return out
 
 
+def folders(top, patterns=IGNORE):
+    """The folders under top, empty ones included, as relative paths."""
+    out = []
+    for path, names, _ in os.walk(top):
+        rel = os.path.relpath(path, top)
+        names[:] = [n for n in names if not os.path.islink(os.path.join(path, n))
+                    and not ignored(os.path.normpath(os.path.join(rel, n)) + "/", patterns)]
+        out += [os.path.normpath(os.path.join(rel, n)) for n in names]
+    return out
+
+
+def one_file(top, name):
+    """Like scan, for a single file of a folder."""
+    st = file_stat(os.path.join(top, name))
+    return Files({name: st} if st and st[0] != "not a file" else {})
+
+
 def file_stat(path):
     try:
         st = os.lstat(path)
