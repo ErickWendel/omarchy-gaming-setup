@@ -68,6 +68,29 @@ def configure(localconfig: dict, wrapper: str, appids) -> list[str]:
     return changed
 
 
+def configure_shortcuts(shortcuts: dict, wrapper: str, appids) -> list[str]:
+    """The same for non-Steam shortcuts; one that does not exist is skipped."""
+    changed = []
+    for item in shortcuts.get("shortcuts", {}).values():
+        appid = str(int(item.get("appid", 0)) & 0xFFFFFFFF)  # stored signed
+        if appid not in appids:
+            continue
+        key = "LaunchOptions" if "LaunchOptions" in item else "launchoptions"
+        updated = with_wrapper(item.get(key, ""), wrapper)
+        if updated != item.get(key, ""):
+            item[key] = updated
+            changed.append(appid)
+    return changed
+
+
+def replace_file(path: Path, write) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    with os.fdopen(fd, "wb") as stream:
+        write(stream)
+    os.chmod(temporary, path.stat().st_mode & 0o777)
+    os.replace(temporary, path)
+
+
 def steam_is_running() -> bool:
     for comm in Path("/proc").glob("[0-9]*/comm"):
         try:
@@ -92,9 +115,18 @@ def main() -> int:
         print(f"Missing Steam configuration: {args.localconfig}", file=sys.stderr)
         return 2
 
+    games = MATCH_RESOLUTION.GAMES
     with args.localconfig.open(encoding="utf-8") as stream:
         localconfig = vdf.load(stream)
-    changed = configure(localconfig, str(args.wrapper), MATCH_RESOLUTION.GAMES)
+    steam_changed = configure(localconfig, str(args.wrapper), [a for a, g in games.items() if not g.shortcut])
+    shortcuts_path = args.localconfig.with_name("shortcuts.vdf")
+    shortcuts, shortcuts_changed = {}, []
+    if shortcuts_path.is_file():
+        shortcuts = vdf.binary_loads(shortcuts_path.read_bytes())
+        shortcuts_changed = configure_shortcuts(
+            shortcuts, str(args.wrapper), {a for a, g in games.items() if g.shortcut}
+        )
+    changed = steam_changed + shortcuts_changed
     if not changed:
         print("Steam launch options are already current.")
         return 0
@@ -105,12 +137,13 @@ def main() -> int:
         / dt.datetime.now().strftime("%Y%m%d-%H%M%S-launch-options")
     )
     backup_dir.mkdir(parents=True, exist_ok=False)
-    shutil.copy2(args.localconfig, backup_dir / args.localconfig.name)
-
-    fd, temporary = tempfile.mkstemp(prefix=".localconfig.vdf.", dir=args.localconfig.parent)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        vdf.dump(localconfig, stream, pretty=True)
-    os.replace(temporary, args.localconfig)
+    if steam_changed:
+        shutil.copy2(args.localconfig, backup_dir / args.localconfig.name)
+        text = vdf.dumps(localconfig, pretty=True)
+        replace_file(args.localconfig, lambda stream: stream.write(text.encode("utf-8")))
+    if shortcuts_changed:
+        shutil.copy2(shortcuts_path, backup_dir / shortcuts_path.name)
+        replace_file(shortcuts_path, lambda stream: stream.write(vdf.binary_dumps(shortcuts)))
     for appid in changed:
         name = MATCH_RESOLUTION.GAMES[appid].name
         print(f"{appid}: {name}: launch options run {args.wrapper.name}")
