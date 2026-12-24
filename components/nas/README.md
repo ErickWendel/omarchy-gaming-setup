@@ -294,6 +294,81 @@ Both machines play the same saves, straight from `/wdblack_4TB/Emulation`.
 Close a game on one machine before starting it on the other; nothing merges
 two sessions.
 
+## Games on a trip
+
+The laptop's **Games share** widget lists the desktop's games with their
+sizes. **Download** copies one to the laptop's SSD; **Travel mode** makes Steam
+play from there when the desktop is out of reach.
+
+**What can be downloaded.** Steam games, and the shortcuts whose program is in
+`/wdblack_4TB/Games` (NFSU2, NFSMW, F1 2020, Rocket League, and FIFA 23 with its
+Mod Manager and mods). Emulators and YARG are not listed, nor is GTA VI: its
+launcher lives in `/wdblack_4TB/Launchers`, which is not shared. A game that
+needs a Proton version the laptop lacks brings it along. Games whose own DRM
+wants the internet still do.
+
+**Which copy plays.** At home the copy is bind-mounted over the shared folder,
+so paths, shortcuts and mods stay the same, but only while it is the same
+version as the desktop's. During an update the laptop plays from the share.
+
+**Travel mode.** The laptop knows home by its router's MAC address, learned
+whenever the desktop answers.
+
+| Desktop out of reach | What happens |
+| --- | --- |
+| On another network | travel mode after 30 s |
+| No network at all | travel mode after 3 min (a router restarting is not a trip) |
+| Home network, desktop off | a notification; the switch in the widget turns it on |
+| A game is running | nothing until it closes |
+
+Switching restarts Steam if it is open. Away from home, Steam can hang on the
+missing share, so it is killed if it has not closed in 30 s. Back home it switches
+off by itself. Turned on by hand, it stays on until you have been away and back,
+or turn it off.
+
+**The sync back home** (`omarchy_nas_sync.py`) compares each file on both
+sides with a record of the last sync:
+
+| Since the last sync | What happens |
+| --- | --- |
+| Changed or added on one side | copied to the other |
+| Different Steam versions | the newer one wins; the desktop's Steam sees it once it is closed and opened |
+| Same file changed on both (mods) | the widget asks which PC's to keep |
+| Saves changed on both | the widget asks, with both dates; neither side is touched until then |
+| Deleted on one side | the widget asks; never repeated by itself |
+
+It waits while the game runs on either PC, and stops while any game runs on the
+laptop. Nothing is written to the desktop unless its own service answered in the
+last 3 minutes. What a sync replaces is kept: on the laptop in
+`~/.local/share/omarchy-nas/backups`, on the desktop in `.omarchy-nas-backups`
+of the share (saves of shortcuts: `~/.local/state/omarchy-nas/offline/backups`).
+Nothing deletes these backups; clear them by hand.
+
+Steam games' saves are in their prefixes, which `omarchy-nas-prefixes` syncs.
+Shortcuts keep theirs on each PC's own disk, so for downloaded ones the desktop
+mirrors the prefix's user folder into the share and takes the laptop's changes
+from there. The first sync asks which saves to keep if both PCs have some.
+
+**A game installed while away** shows as "only on the laptop", with **Copy to PC**.
+
+**Disk space.** The cache image is sparse: it takes what the cache holds, not
+`nas.cache_gb`. Every 5 minutes `omarchy-nas-cache-space` returns freed blocks to
+the SSD and keeps 50 GB free, plus what a running download needs. To shrink the
+cache it grows a ballast file inside it, and `cachefilesd` drops the files read
+longest ago to fit. The rest of the cache stays.
+
+```bash
+omarchy-nas-offline status                 # what the widget shows
+omarchy-nas-offline download steam:367520
+omarchy-nas-offline travel on
+journalctl --user -u omarchy-nas-offline   # what it did, on either PC
+```
+
+A polkit rule lets this user start and stop the three units behind it
+(`omarchy-nas-travel`, `omarchy-nas-offline-binds`, `omarchy-nas-cache-space`)
+without a password. Install on both PCs: without the desktop's half, nothing is
+sent back.
+
 ## Decisions (2026-12-20)
 
 - One machine plays at a time; both may install and update games. Nothing
@@ -365,5 +440,6 @@ components/nas/steam-sync erickwendel@erickwendel-msi-vectora16.local
 Run `./setup.sh` on the laptop too, so the wrappers those shortcuts call
 (`~/.local/bin/*`) exist there.
 
-The laptop keeps no game installs of its own: its old copies of Cyberpunk 2077
+The laptop keeps no game installs of its own, except those downloaded for a
+trip (above): its old copies of Cyberpunk 2077
 and Mortal Kombat 1 were deleted on 2026-12-22, and the space went to the cache.

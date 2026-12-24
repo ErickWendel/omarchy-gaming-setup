@@ -20,7 +20,10 @@
 #
 # Copies are rsync --update without --delete: a newer file is never
 # overwritten by an older one, and files deleted on one side stay on the other.
-# Only one machine plays at a time, so the two sides do not race on a file.
+# A prefix that changed on both sides since the last sync (a trip with the
+# laptop while someone played on the desktop) is not merged: it gets a
+# <appid>.conflict file (both times) and waits for the user's choice in the
+# Games share widget (omarchy-nas-offline resolve).
 set -uo pipefail
 
 conf=${OMARCHY_NAS_CONF:-/etc/omarchy-nas.conf}
@@ -67,6 +70,15 @@ apps() {
 shared_newer() { [[ $shared/$1/pfx/user.reg -nt $state/$1.synced ]]; }
 local_changed() { [[ -n $(find "$local_dir/$1" -newer "$state/$1.synced" -print -quit 2>/dev/null) ]]; }
 
+held() { [[ -e $state/$1.conflict ]]; }
+hold() {
+  held "$1" && return 0
+  local laptop
+  laptop=$(stat -c %Y -- "$local_dir/$1/pfx/user.reg" 2>/dev/null || echo 0)
+  printf '%s %s\n' "$(stat -c %Y -- "$shared/$1/pfx/user.reg")" "$laptop" | run_user tee -- "$state/$1.conflict" >/dev/null
+  say "$1: played on both PCs; waiting for a choice in the Games share widget"
+}
+
 mark() { run_user touch -- "$state/$1.synced.new"; }
 commit() { run_user mv -f -- "$state/$1.synced.new" "$state/$1.synced"; }
 
@@ -96,8 +108,10 @@ adopt() {
     say "$id: copying the prefix to the laptop (once)"
     mark "$id"
     copy "$shared/$id" "$local_dir/$id" && commit "$id" || { say "$id: copy failed; left on the share"; return 1; }
+  elif held "$id"; then
+    : # runs from the laptop, synced nowhere, until the user chooses
   elif shared_newer "$id"; then
-    pull "$id" || return 1
+    if local_changed "$id"; then hold "$id"; else pull "$id" || return 1; fi
   fi
   "$mount_cmd" --bind -- "$local_dir/$id" "$library/compatdata/$id" || return 1
   if [[ -d $library/shadercache/$id ]] && ! "$mountpoint_cmd" -q "$library/shadercache/$id"; then
@@ -128,6 +142,10 @@ sync_all() {
   for id in $(apps); do
     if ! bound "$id"; then
       adopt "$id"
+    elif held "$id"; then
+      continue
+    elif local_changed "$id" && shared_newer "$id"; then
+      hold "$id"
     elif local_changed "$id"; then
       push "$id"
     elif shared_newer "$id" && ! running "$id"; then
@@ -140,7 +158,7 @@ stop() {
   local id
   for id in $(apps); do
     bound "$id" || continue
-    local_changed "$id" && push "$id"
+    held "$id" || { local_changed "$id" && { if shared_newer "$id"; then hold "$id"; else push "$id"; fi; }; }
     "$mountpoint_cmd" -q "$library/shadercache/$id" && "$umount_cmd" -l -- "$library/shadercache/$id"
     "$umount_cmd" -l -- "$library/compatdata/$id"
   done

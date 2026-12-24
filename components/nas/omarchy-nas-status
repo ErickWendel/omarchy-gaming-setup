@@ -25,6 +25,7 @@ LOADS = os.environ.get(
     "OMARCHY_NAS_LOADS", os.path.expanduser("~/.local/state/omarchy-nas/loads.log"))
 # A game counts as loading until it has read less than this for IDLE seconds.
 ACTIVE_BPS = 1024 * 1024
+OFFLINE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-nas-offline.json")
 # Reads served by the laptop's cache never touch the network, so the game's
 # own read rate counts too; above this it is still loading (gameplay streams
 # far less).
@@ -88,6 +89,16 @@ def wifi_mbps():
     return 0
 
 
+def offline_report(path, fresh):
+    """What omarchy-nas-offline last wrote there, unless it is too old."""
+    try:
+        with open(path) as f:
+            report = json.load(f)
+        return report if time.time() - report.get("time", 0) < fresh else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def server(c):
     try:
         status = json.load(open(STATUS))
@@ -108,6 +119,8 @@ def server(c):
         "laptop": c.get("NAS_CLIENT", ""),
         "rate": rate("server", served),
         "sleep_blocked": bool(status.get("sleep_blocked")),
+        "offline": offline_report(
+            f"{c.get('NAS_ROOT', '/wdblack_4TB')}/SteamLibrary/.omarchy-nas/offline/laptop.json", 90 * 86400),
         "dashboard": "http://localhost:19999",
     }
 
@@ -253,18 +266,24 @@ def client(c):
     cache = {}
     try:
         usage = shutil.disk_usage(CACHE_DIR)
-        cache = {"used": usage.used, "total": usage.total}
+        # The ballast (omarchy-nas-offline-root space) only keeps the cache small.
+        ballast = os.path.join(CACHE_DIR, "omarchy-nas-ballast")
+        held = os.stat(ballast).st_size if os.path.exists(ballast) else 0
+        cache = {"used": max(0, usage.used - held), "total": usage.total - held}
     except OSError:
         pass
     rate_now = rate("client", read)
+    offline = offline_report(OFFLINE, 30)
+    travel = bool(offline) and offline.get("mode") == "travel"
     return {
         "role": "client",
-        "state": "mounted" if mounted else ("idle" if reachable else "unreachable"),
+        "state": "travel" if travel else "mounted" if mounted else ("idle" if reachable else "unreachable"),
         "mounted": mounted,
         "server": server_host,
         "rate": rate_now,
         "game": track_game(root, read, rate_now),
         "cache": cache,
+        "offline": offline,
         "dashboard": f"http://{server_host or 'localhost'}:19999",
     }
 

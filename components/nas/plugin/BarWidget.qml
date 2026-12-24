@@ -36,6 +36,7 @@ BarWidget {
     var s = info.state
     if (info.role === "server") return s === "serving" ? strings.t("state.serving") : strings.t("state.idle.server")
     if (info.role === "client") {
+      if (s === "travel") return strings.t("state.travel")
       if (s === "mounted") return strings.t("state.mounted")
       if (s === "unreachable") return strings.t("state.unreachable")
       return strings.t("state.idle.client")
@@ -45,6 +46,26 @@ BarWidget {
   readonly property string titleText: info.role === "server" ? strings.t("title.server")
     : info.role === "client" ? strings.t("title.client") : strings.t("title.none")
 
+  // Games downloaded to the laptop (omarchy-nas-offline). On the desktop only
+  // the names the laptop reported; the controls are on the laptop.
+  readonly property var offline: info.offline || null
+  readonly property bool manages: info.role === "client" && offline !== null
+  readonly property var games: manages ? (offline.games || []) : []
+  readonly property var job: manages ? (offline.job || null) : null
+  property string confirming: ""
+  onPopupOpenChanged: confirming = ""
+
+  function act(args) {
+    confirming = ""
+    Quickshell.execDetached(["omarchy-nas-offline"].concat(args))
+  }
+  function size(bytes) {
+    var b = Number(bytes || 0)
+    if (b >= 1073741824) return strings.t("unit.gb").arg(Commons.I18n.formatNumber(b / 1073741824, b < 10737418240 ? 1 : 0))
+    return strings.t("unit.mb").arg(Commons.I18n.formatNumber(b / 1048576, 0))
+  }
+  function when(seconds) { return seconds ? Qt.formatDateTime(new Date(seconds * 1000), "d MMM hh:mm") : "?" }
+
   // Detail rows shared by the tooltip and the popup card.
   readonly property var rows: {
     var r = []
@@ -52,6 +73,8 @@ BarWidget {
       if ((info.clients || []).length) r.push(strings.t("row.clients").arg(plain(info.clients.join(", "))))
       r.push(strings.t("row.laptop").arg(plain(info.laptop)))
       r.push(strings.t("row.rate.server").arg(speed(info.rate)))
+      var held = ((info.offline || {}).games || []).map(function(g) { return plain(g.name) })
+      if (held.length) r.push(strings.t("row.laptop.games").arg(held.join(", ")))
       r.push(info.sleep_blocked ? strings.t("row.sleep.blocked") : strings.t("row.sleep.free"))
     } else if (info.role === "client") {
       if ((info.mounted || []).length) r.push(strings.t("row.mounted").arg(plain(info.mounted.join(", "))))
@@ -94,9 +117,9 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    // 󰣳 nas, 󰌙 lan disconnected
-    text: (root.info.state === "unreachable" ? "󰌙" : "󰣳")
-      + (Number(root.info.rate || 0) >= 102400 ? " " + root.speed(root.info.rate) : "")
+    // 󰣳 nas, 󰌙 lan disconnected, 󰀝 airplane, 󰇚 download
+    text: (root.info.state === "travel" ? "󰀝" : root.info.state === "unreachable" ? "󰌙" : "󰣳")
+      + (root.job ? " 󰇚" : "") + (Number(root.info.rate || 0) >= 102400 ? " " + root.speed(root.info.rate) : "")
     active: root.info.state === "unreachable"
     tooltipText: root.plain(root.titleText + ": " + root.stateText)
     onPressed: function(mouseButton) {
@@ -108,13 +131,116 @@ BarWidget {
     }
   }
 
+  component Label: Text {
+    textFormat: Text.PlainText
+    color: Commons.Color.popups.text
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+    wrapMode: Text.Wrap
+  }
+
+  component GameRow: Column {
+    id: row
+    required property var modelData
+    readonly property string key: modelData.key
+    readonly property bool working: root.job !== null && root.job.key === key
+    width: parent ? parent.width : 0
+    spacing: Style.space(4)
+
+    Item {
+      width: parent.width
+      height: Math.max(names.implicitHeight, actions.implicitHeight)
+
+      Column {
+        id: names
+        anchors.left: parent.left
+        anchors.right: actions.left
+        anchors.rightMargin: Style.space(8)
+        anchors.verticalCenter: parent.verticalCenter
+        Label { width: parent.width; wrapMode: Text.NoWrap; elide: Text.ElideRight; text: row.modelData.name }
+        Label {
+          width: parent.width
+          opacity: 0.7
+          font.pixelSize: Style.font.bodySmall
+          text: strings.t("game." + row.modelData.state).arg(root.size(row.modelData.size))
+        }
+      }
+      Row {
+        id: actions
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(6)
+        Button {
+          visible: root.offline.reachable && (row.modelData.state === "remote" || row.modelData.state === "paused")
+          bordered: true
+          text: strings.t(row.modelData.state === "paused" ? "action.resume" : "action.download")
+          onClicked: root.act(["download", row.key])
+        }
+        Button {
+          visible: !row.modelData.ready && (row.working || row.modelData.state === "queued")
+          bordered: true
+          text: strings.t("action.cancel")
+          onClicked: root.act(["cancel", row.key])
+        }
+        Button {
+          visible: root.offline.reachable && root.offline.mode === "home" && !row.working
+            && ["synced", "paused", "error"].indexOf(row.modelData.state) >= 0
+          bordered: true
+          active: root.confirming === row.key
+          text: strings.t(root.confirming === row.key ? "action.confirm" : "action.remove")
+          onClicked: { if (root.confirming === row.key) root.act(["remove", row.key]); else root.confirming = row.key }
+        }
+        Button {
+          visible: root.offline.reachable && row.modelData.state === "laptop" && !row.working
+          bordered: true
+          text: strings.t("action.copy")
+          onClicked: root.act(["copy-to-pc", row.key])
+        }
+      }
+    }
+    Label {
+      width: parent.width
+      visible: row.modelData.note !== ""
+      opacity: 0.7
+      font.pixelSize: Style.font.bodySmall
+      text: row.modelData.note
+    }
+    Label {
+      width: parent.width
+      visible: row.modelData.saves !== null || row.modelData.conflict
+      color: Commons.Color.urgent
+      font.pixelSize: Style.font.bodySmall
+      text: row.modelData.saves
+        ? strings.t("ask.saves").arg(root.when(row.modelData.saves.pc)).arg(root.when(row.modelData.saves.laptop))
+        : strings.t("ask.files")
+    }
+    Row {
+      visible: row.modelData.saves !== null || row.modelData.conflict
+      spacing: Style.space(6)
+      Button { bordered: true; text: strings.t("action.pc"); onClicked: root.act(["resolve", row.key, "pc"]) }
+      Button { bordered: true; text: strings.t("action.laptop"); onClicked: root.act(["resolve", row.key, "laptop"]) }
+    }
+    Label {
+      width: parent.width
+      visible: row.modelData.deleted > 0
+      font.pixelSize: Style.font.bodySmall
+      text: strings.t("ask.deleted").arg(row.modelData.deleted)
+    }
+    Row {
+      visible: row.modelData.deleted > 0
+      spacing: Style.space(6)
+      Button { bordered: true; text: strings.t("action.delete"); onClicked: root.act(["deletions", row.key, "apply"]) }
+      Button { bordered: true; text: strings.t("action.keep"); onClicked: root.act(["deletions", row.key, "keep"]) }
+    }
+  }
+
   PopupCard {
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(300))
+    contentWidth: popup.fittedContentWidth(Style.space(root.manages ? 420 : 300))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -149,6 +275,73 @@ BarWidget {
           opacity: 0.85
           font.family: Style.font.family
           font.pixelSize: Style.font.body
+        }
+      }
+      Item {
+        width: parent.width
+        height: travelSwitch.implicitHeight
+        visible: root.manages
+        Label {
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: strings.t("travel.label")
+        }
+        ToggleSwitch {
+          id: travelSwitch
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          checked: root.manages && root.offline.mode === "travel"
+          onToggled: root.act(["travel", root.offline.mode === "travel" ? "off" : "on"])
+        }
+      }
+      Label {
+        width: parent.width
+        visible: root.manages && root.offline.pc_off === true
+        color: Commons.Color.urgent
+        text: strings.t("travel.off.home")
+      }
+      Label {
+        width: parent.width
+        visible: root.job !== null
+        text: root.job ? strings.t(root.job.download ? "job.download" : "job.sync").arg(root.job.name)
+          .arg(root.size(root.job.done)).arg(root.size(root.job.total)).arg(root.speed(root.job.rate)) : ""
+      }
+      Rectangle {
+        width: parent.width
+        height: Style.space(4)
+        radius: height / 2
+        visible: root.job !== null
+        color: Qt.alpha(Commons.Color.popups.text, 0.2)
+        Rectangle {
+          height: parent.height
+          radius: parent.radius
+          width: root.job && root.job.total > 0 ? parent.width * Math.min(1, root.job.done / root.job.total) : 0
+          color: Commons.Color.accent
+        }
+      }
+      Label {
+        visible: root.manages
+        font.bold: true
+        text: strings.t("games.title")
+      }
+      Label {
+        visible: root.manages
+        opacity: 0.7
+        font.pixelSize: Style.font.bodySmall
+        text: root.manages ? strings.t("games.space").arg(root.size(root.offline.available)) : ""
+      }
+      Flickable {
+        width: parent.width
+        height: Math.min(list.implicitHeight, Style.space(360))
+        visible: root.games.length > 0
+        contentHeight: list.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        Column {
+          id: list
+          width: parent.width
+          spacing: Style.space(10)
+          Repeater { model: root.games; delegate: GameRow {} }
         }
       }
       Text {

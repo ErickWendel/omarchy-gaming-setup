@@ -1,0 +1,295 @@
+"""omarchy-nas-offline on scratch folders: no network, mounts, Steam or systemd."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+
+import vdf
+
+NAS = Path(__file__).parents[1] / "components/nas"
+APPS = "SteamLibrary/steamapps"
+
+
+def load(name):
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(NAS / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+class Offline(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.dir = Path(self.tmp.name)
+        m = self.m = load("omarchy-nas-offline")
+        m.DATA, m.STATE, m.STEAM = f"{d}/data", f"{d}/state", f"{d}/lapsteam"
+        m.PREFIX_STATE, m.VIEW, m.PREFIX_VIEW = f"{d}/pstate", f"{d}/pc", f"{d}/pc/{APPS}/compatdata"
+        m.STORE, m.KEEP_FREE, m.PC_KEEP_FREE = f"{d}/data/offline", 0, 0
+        m.notify = lambda *a: self.notes.append(a)
+        m.running_apps = lambda *a: self.running
+        m.steam_running = lambda: self.steam
+        m.systemctl = lambda *a, **k: type("R", (), {"returncode": 0, "stderr": ""})()
+        self.notes, self.running, self.steam = [], set(), False
+        self.clock = 1_700_000_000
+        self.pc, self.store = d / "pc", d / "data/offline"
+        self.hub = self.pc / "SteamLibrary/.omarchy-nas/offline"
+        self.manifest(self.pc / APPS, 10, "Ten", 5)
+        self.put(self.pc / APPS / "common/Ten/ten.exe", "v5")
+        self.put(self.pc / "Games/Mod Game/speed.exe", "x")
+        self.put(self.pc / "Games/Mod Game/scripts/a.ini", "a")
+        self.shortcuts([(7, "Mod Game", '"/games/Games/Mod Game/speed.exe"'),
+                        (8, "Emulated", '"/games/Emulation/tools/x.sh"')])
+        self.heartbeat()
+        self.c = m.Client({"NAS_ROOT": "/games", "NAS_SERVER": "desk.local"})
+        self.c.refresh_catalog()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def put(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.clock += 10
+        os.utime(path, (self.clock, self.clock))
+
+    def manifest(self, folder, appid, name, build, flags=4):
+        self.put(folder / f"appmanifest_{appid}.acf",
+                 f'"AppState"\n{{\n\t"appid"\t\t"{appid}"\n\t"name"\t\t"{name}"\n\t"StateFlags"\t\t"{flags}"\n'
+                 f'\t"installdir"\t\t"{name}"\n\t"SizeOnDisk"\t\t"100"\n\t"buildid"\t\t"{build}"\n}}\n')
+
+    def shortcuts(self, items):
+        path = self.pc / "SteamLibrary/.omarchy-nas/steam/shortcuts.vdf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(vdf.binary_dumps({"shortcuts": {
+            str(n): {"appid": a, "AppName": name, "Exe": exe} for n, (a, name, exe) in enumerate(items)}}))
+
+    def heartbeat(self, running=(), age=0):
+        self.m.save(f"{self.hub}/pc.json", {"time": time.time() - age, "running": list(running), "sizes": {}})
+
+    def get(self, key):
+        self.c.download(key)
+        self.c.sync_game(key)
+
+    def test_catalog_lists_steam_and_shortcut_games_only(self):
+        self.manifest(self.pc / APPS, 1493710, "Proton Experimental", 1)
+        self.c.refresh_catalog()
+        shown = {g["name"] for g in self.c.status()["games"]}
+        self.assertEqual(shown, {"Ten", "Mod Game"})
+
+    def test_download_then_play_from_the_laptop(self):
+        self.get("steam:10")
+        self.assertEqual((self.store / APPS / "common/Ten/ten.exe").read_text(), "v5")
+        self.assertEqual(self.c.games["steam:10"]["state"], "synced")
+        self.c.bind()
+        self.assertEqual(self.c.bound, [f"{APPS}/common/Ten"])
+        self.manifest(self.pc / APPS, 10, "Ten", 6)
+        self.c.bind()
+        self.assertEqual(self.c.bound, [])
+
+    def test_update_from_the_trip_reaches_the_pc(self):
+        self.get("steam:10")
+        self.put(self.store / APPS / "common/Ten/ten.exe", "v7")
+        self.manifest(self.store / APPS, 10, "Ten", 7)
+        self.put(self.pc / APPS / "common/Ten/ten.exe", "v6")
+        self.manifest(self.pc / APPS, 10, "Ten", 6)
+        self.c.sync_game("steam:10")
+        self.assertEqual((self.pc / APPS / "common/Ten/ten.exe").read_text(), "v7")
+        server = self.m.Server({"NAS_ROOT": str(self.pc)})
+        self.steam = True
+        server.apply_manifests()
+        self.assertEqual(self.m.manifest(f"{self.pc}/{APPS}/appmanifest_10.acf")["build"], 6)
+        self.steam = False
+        server.apply_manifests()
+        self.assertEqual(self.m.manifest(f"{self.pc}/{APPS}/appmanifest_10.acf")["build"], 7)
+        self.c.sync_game("steam:10")
+        self.c.bind()
+        self.assertEqual(self.c.bound, [f"{APPS}/common/Ten"])
+
+    def test_update_from_the_pc_reaches_the_laptop(self):
+        self.get("steam:10")
+        self.put(self.pc / APPS / "common/Ten/ten.exe", "v6")
+        self.manifest(self.pc / APPS, 10, "Ten", 6)
+        self.c.sync_game("steam:10")
+        self.assertEqual((self.store / APPS / "common/Ten/ten.exe").read_text(), "v6")
+        self.assertEqual(self.m.manifest(f"{self.store}/{APPS}/appmanifest_10.acf")["build"], 6)
+
+    def test_half_updated_laptop_copy_is_not_pushed(self):
+        self.get("steam:10")
+        self.put(self.store / APPS / "common/Ten/ten.exe", "half")
+        self.manifest(self.store / APPS, 10, "Ten", 7, flags=1026)
+        self.c.sync_game("steam:10")
+        self.assertEqual((self.pc / APPS / "common/Ten/ten.exe").read_text(), "v5")
+        self.assertEqual((self.store / APPS / "common/Ten/ten.exe").read_text(), "v5")
+
+    def test_nothing_is_pushed_while_the_pc_plays_or_is_silent(self):
+        self.get("shortcut:7")
+        self.put(self.store / "Games/Mod Game/scripts/a.ini", "laptop")
+        for beat in ({"running": ["7"]}, {"age": 999}):
+            self.heartbeat(**beat)
+            with self.assertRaises(self.m.Later):
+                self.c.sync_game("shortcut:7")
+            self.assertEqual((self.pc / "Games/Mod Game/scripts/a.ini").read_text(), "a")
+
+    def test_mod_conflict_waits_then_keeps_the_choice_and_a_backup(self):
+        self.get("shortcut:7")
+        self.put(self.store / "Games/Mod Game/scripts/a.ini", "laptop")
+        self.put(self.pc / "Games/Mod Game/scripts/a.ini", "pc!")
+        self.c.sync_game("shortcut:7")
+        self.assertEqual(self.c.games["shortcut:7"]["state"], "conflict")
+        self.assertEqual((self.pc / "Games/Mod Game/scripts/a.ini").read_text(), "pc!")
+        self.c.sync_game("shortcut:7", "local")
+        self.assertEqual((self.pc / "Games/Mod Game/scripts/a.ini").read_text(), "laptop")
+        saved = list((self.pc / "Games/.omarchy-nas-backups").rglob("a.ini"))
+        self.assertEqual([p.read_text() for p in saved], ["pc!"])
+
+    def test_remove_deletes_only_the_copy(self):
+        self.get("shortcut:7")
+        self.c.remove("shortcut:7")
+        self.assertFalse((self.store / "Games/Mod Game").exists())
+        self.assertTrue((self.pc / "Games/Mod Game/speed.exe").exists())
+        self.assertNotIn("shortcut:7", self.c.games)
+
+    def test_remove_refuses_unsynced_changes_and_odd_paths(self):
+        self.get("shortcut:7")
+        self.put(self.store / "Games/Mod Game/scripts/a.ini", "laptop")
+        self.put(self.pc / "Games/Mod Game/scripts/a.ini", "pc!")
+        with self.assertRaises(ValueError):
+            self.c.remove("shortcut:7")
+        self.assertTrue((self.store / "Games/Mod Game/speed.exe").exists())
+        for bad in ("", "Games", "Games/", "Games/..", "Games/a/b", f"{APPS}/common", f"{APPS}/common/.."):
+            with self.assertRaises(ValueError):
+                self.c.delete_copy(bad)
+        os.symlink(self.pc / "Games/Mod Game", self.store / "Games/Link")
+        with self.assertRaises(ValueError):
+            self.c.delete_copy("Games/Link")
+
+    def test_deletion_is_repeated_only_when_asked(self):
+        self.get("shortcut:7")
+        (self.store / "Games/Mod Game/scripts/a.ini").unlink()
+        self.c.sync_game("shortcut:7")
+        self.assertTrue((self.pc / "Games/Mod Game/scripts/a.ini").exists())
+        self.assertEqual(self.c.games["shortcut:7"]["deleted"], [1, 0])
+        self.c.deletions("shortcut:7", "apply")
+        self.assertFalse((self.pc / "Games/Mod Game/scripts/a.ini").exists())
+        self.assertEqual(self.c.games["shortcut:7"]["deleted"], [0, 0])
+
+    def test_shortcut_saves_round_trip_and_conflict(self):
+        self.get("shortcut:7")
+        lap = Path(self.m.saves_dir(self.m.STEAM, "7"))
+        pcsteam = f"{self.dir}/pcsteam"
+        pc = Path(self.m.saves_dir(pcsteam, "7"))
+        server = self.m.Server({"NAS_ROOT": str(self.pc)})
+
+        def on_pc():
+            mine, self.m.STEAM = self.m.STEAM, pcsteam
+            try:
+                server.exchange_saves("7")
+            finally:
+                self.m.STEAM = mine
+        self.put(pc / "Documents/save", "one")
+        lap.mkdir(parents=True)
+        on_pc()
+        self.c.sync_saves("shortcut:7")
+        self.assertEqual((lap / "Documents/save").read_text(), "one")
+        self.put(lap / "Documents/save", "trip")
+        self.c.sync_saves("shortcut:7")
+        on_pc()
+        self.assertEqual((pc / "Documents/save").read_text(), "trip")
+        self.c.sync_saves("shortcut:7")
+        # Played on both; and on the PC after the laptop had already sent.
+        self.put(lap / "Documents/save", "laptop 2")
+        self.c.sync_saves("shortcut:7")
+        self.put(pc / "Documents/save", "pc 2")
+        on_pc()
+        self.assertEqual((pc / "Documents/save").read_text(), "pc 2")
+        self.c.sync_saves("shortcut:7")
+        self.assertTrue(self.c.games["shortcut:7"]["save_conflict"])
+        self.assertEqual((lap / "Documents/save").read_text(), "laptop 2")
+        self.c.sync_saves("shortcut:7", "remote")
+        self.assertEqual((lap / "Documents/save").read_text(), "pc 2")
+        self.assertFalse(self.c.games["shortcut:7"]["save_conflict"])
+        kept = [p.read_text() for p in (self.dir / "data/backups").rglob("save")]
+        self.assertIn("laptop 2", kept)
+
+    def test_prefix_choice_replaces_whole_and_backs_up(self):
+        lap = self.dir / "data/compatdata/10/pfx"
+        pc = self.pc / APPS / "compatdata/10/pfx"
+        for side, text in ((lap, "laptop"), (pc, "pc")):
+            self.put(side / "drive_c/users/steamuser/save", text)
+            self.put(side / f"drive_c/users/steamuser/only-{text}", text)
+            self.put(side / "user.reg", text)
+        self.put(self.dir / "pstate/10.conflict", "1 2\n")
+        self.c.resolve_prefix("10", "laptop")
+        self.assertEqual((pc / "drive_c/users/steamuser/save").read_text(), "laptop")
+        self.assertFalse((pc / "drive_c/users/steamuser/only-pc").exists())
+        self.assertEqual([p.read_text() for p in (self.dir / "data/backups").rglob("only-pc")], ["pc"])
+        self.assertFalse((self.dir / "pstate/10.conflict").exists())
+
+    def test_game_installed_away_moves_to_steams_own_library(self):
+        self.get("steam:10")
+        self.manifest(self.store / APPS, 99, "New", 1)
+        self.put(self.store / APPS / "common/New/new.exe", "n")
+        (self.dir / "lapsteam/steamapps/common").mkdir(parents=True)
+        self.c.keep_new_games()
+        self.assertTrue((self.dir / "lapsteam/steamapps/common/New/new.exe").exists())
+        self.assertTrue((self.store / APPS / "common/Ten/ten.exe").exists())
+        self.assertIn("laptop:99", self.c.laptop_only())
+        server = self.m.Server({"NAS_ROOT": str(self.pc)})
+        self.steam = True  # Steam open on the PC does not hold back a new game
+        self.m.Client.stop_steam = lambda c: False
+        sleep, self.m.time.sleep = self.m.time.sleep, lambda s: server.apply_manifests()
+        try:
+            self.c.copy_to_pc("laptop:99")
+        finally:
+            self.m.time.sleep = sleep
+        self.assertTrue((self.pc / APPS / "appmanifest_99.acf").exists())
+        self.assertEqual((self.pc / APPS / "common/New/new.exe").read_text(), "n")
+        self.assertTrue((self.store / APPS / "common/New/new.exe").exists())
+        self.assertIn("steam:99", self.c.games)
+
+    def test_decide(self):
+        def d(mode="home", reachable=False, home=False, network=True, playing=False, waited=999, forced=False, left=False):
+            return self.m.decide(mode, reachable, home, network, playing, waited, forced, left)
+        self.assertEqual(d(), "on")
+        self.assertIsNone(d(waited=5))
+        self.assertIsNone(d(network=False, waited=60))
+        self.assertEqual(d(network=False), "on")
+        self.assertEqual(d(home=True), "ask")
+        self.assertEqual(d(playing=True), "close-game")
+        self.assertIsNone(d(reachable=True))
+        self.assertEqual(d("travel", reachable=True), "off")
+        self.assertIsNone(d("travel", reachable=True, playing=True))
+        self.assertIsNone(d("travel", reachable=True, forced=True))
+        self.assertEqual(d("travel", reachable=True, forced=True, left=True), "off")
+        self.assertIsNone(d("travel"))
+
+
+class CacheSpace(unittest.TestCase):
+    def test_ballast_leaves_room_for_the_ssd_and_downloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "conf"
+            conf.write_text(f"NAS_ROLE=client\nNAS_USER={os.environ.get('USER') or os.getlogin()}\n")
+            os.environ["OMARCHY_NAS_CONF"] = str(conf)
+            try:
+                m = load("omarchy-nas-offline-root")
+            finally:
+                del os.environ["OMARCHY_NAS_CONF"]
+        gb = m.GB
+        # 400 GB cache disk holding 150, SSD with 460 free: the cache may grow.
+        self.assertEqual(m.ballast_target(400 * gb, 250 * gb, 0, 460 * gb, 0), 0)
+        # 100 free: it may grow by 50 at most, to 200.
+        self.assertEqual(m.ballast_target(400 * gb, 250 * gb, 0, 100 * gb, 0) // gb, 160)
+        # A 120 GB download with 100 free: the cache must shrink to 80.
+        self.assertEqual(m.ballast_target(400 * gb, 250 * gb, 0, 100 * gb, 120 * gb) // gb, 280)
+        # Never so much that cachefilesd has nothing left to work with.
+        self.assertLessEqual(m.ballast_target(400 * gb, 250 * gb, 0, 0, 900 * gb), 0.88 * 400 * gb)
+
+
+if __name__ == "__main__":
+    unittest.main()
