@@ -1,0 +1,1242 @@
+#!/usr/bin/env python3
+"""Games downloaded to the laptop for a trip, and their sync back home.
+
+  omarchy-nas-offline watch                       the user service, on both PCs
+  omarchy-nas-offline status                      what the bar widget shows, as JSON
+  omarchy-nas-offline download|cancel|remove KEY  KEY: steam:<appid>, shortcut:<appid>
+  omarchy-nas-offline resolve KEY pc|laptop       settle a conflict, keep a backup
+  omarchy-nas-offline deletions KEY apply|keep    repeat deletions on the other PC
+  omarchy-nas-offline copy-to-pc KEY              a game installed while away
+  omarchy-nas-offline travel on|off
+  omarchy-nas-offline sync
+
+Commands are files in a queue the service works through, one job at a time.
+See components/nas/README.md, "Games on a trip". Root work (mounts, cache
+space) is done by omarchy-nas-offline-root through three systemd units.
+"""
+import collections
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+for _lib in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/omarchy-nas"):
+    if os.path.exists(os.path.join(_lib, "omarchy_nas_sync.py")):
+        sys.path.insert(0, _lib)
+        break
+import omarchy_nas_sync as engine  # noqa: E402
+
+HOME = os.path.expanduser("~")
+CONF = os.environ.get("OMARCHY_NAS_CONF", "/etc/omarchy-nas.conf")
+DATA = os.environ.get("OMARCHY_NAS_DATA", f"{HOME}/.local/share/omarchy-nas")
+STATE = os.environ.get("OMARCHY_NAS_OFFLINE_STATE", f"{HOME}/.local/state/omarchy-nas/offline")
+PREFIX_STATE = os.environ.get("OMARCHY_NAS_PREFIX_STATE", f"{HOME}/.local/state/omarchy-nas/prefixes")
+STEAM = os.environ.get("STEAM_ROOT", f"{HOME}/.local/share/Steam")
+VIEW = os.environ.get("OMARCHY_NAS_SYNC_VIEW", "/run/omarchy-nas/sync")
+PREFIX_VIEW = os.environ.get("OMARCHY_NAS_SHARED_VIEW", "/run/omarchy-nas/compatdata")
+STATUS = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-nas-offline.json")
+CACHE_DIR = "/var/cache/fscache"
+STORE = f"{DATA}/offline"
+APPS = "SteamLibrary/steamapps"
+GB = 1024 ** 3
+KEEP_FREE = 50 * GB          # on the laptop's SSD
+PC_KEEP_FREE = 20 * GB       # on the desktop's games disk
+PC_FRESH = 180               # seconds a desktop heartbeat counts for
+AWAY_AFTER = 30              # on another network
+NO_NETWORK_AFTER = 180       # with no network at all (a router restarting is not a trip)
+RESCAN = 600
+PACE_WINDOW = 20             # seconds the shown speed and time left look back
+# Steam's StateFlags that leave the files whole: installed (4), update known but
+# not started (2) and a few harmless ones. Any other bit: files are changing.
+WHOLE = 4 | 2 | 8 | 16 | 64
+
+# Steam's names for its Proton builds, as app ids in the shared library.
+PROTON = {"proton_9": "2805730", "proton_11": "4628710", "proton_experimental": "1493710", "proton_hotfix": "2180100"}
+TOOL_NAME = re.compile(r"^(Proton\b|Steam Linux Runtime|Legacy Steam Runtime|Steamworks Common)")
+# Shortcuts that need more than the folder their program is in.
+EXTRA_FOLDERS = {"FIFA Mod Manager": ["FIFA 23", "FIFA 23 Mods"]}
+# Shortcuts that run a script of ours instead of a program in Games: what to
+# download, and where they keep saves when that is not a Proton prefix.
+# "process" finds the game when it was not started through Steam.
+SPECIAL = {
+    "vodka-gta6": {"appid": "4221280919", "folders": ["Games/Grand Theft Auto VI", "Launchers/vodka"],
+                   "saves": ".local/share/vodka/data", "process": (b"vodka.exe", b"--execute"),
+                   "ignore": ("*/settings.ini*", "*/nr-session.owner")},
+}
+# Per-machine graphics settings and rubbish inside a shortcut's prefix.
+SAVE_IGNORE = engine.IGNORE + (
+    "*/temp/*", "*/hardwaresettings/*", "*/tasystemsettings.ini", "*/fifasetup.ini", "*/fc_setup.ini",
+    "*/cache/*", "*/caches/*", "*/shadercache/*", "*/crashdumps/*", "*/inetcache/*")
+
+
+class Later(Exception):
+    """Not now; the next pass tries again. The text is shown in the widget."""
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def conf():
+    out = {}
+    try:
+        with open(CONF) as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and not key.startswith("#"):
+                    out[key] = value.strip('"')
+    except OSError:
+        pass
+    return out
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+save = engine.save_json
+
+
+def manifest(path):
+    """{appid, name, installdir, build, flags, size, text} or None."""
+    try:
+        with open(path, errors="replace") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        raise engine.Unavailable(f"cannot read {path}: {err.strerror}") from err
+
+    def field(name):
+        m = re.search(rf'^\s*"{name}"\s+"([^"]*)"', text, re.M | re.I)
+        return m.group(1) if m else ""
+
+    def num(name):
+        return int(field(name)) if field(name).isdigit() else 0
+    folder = field("installdir")
+    if not field("appid").isdigit() or not folder or "/" in folder or folder in (".", ".."):
+        return None
+    return {"appid": field("appid"), "name": field("name") or folder, "installdir": folder,
+            "build": num("buildid"), "flags": num("StateFlags"), "size": num("SizeOnDisk"), "text": text}
+
+
+def manifests(steamapps):
+    out = {}
+    for path in glob.glob(f"{glob.escape(steamapps)}/appmanifest_*.acf"):
+        m = manifest(path)
+        if m:
+            out[m["appid"]] = m
+    return out
+
+
+def whole(m):
+    return bool(m["flags"] & 4) and not m["flags"] & ~WHOLE
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w") as f:
+        f.write(text)
+    os.replace(path + ".new", path)
+
+
+def running_apps(proc="/proc"):
+    """App ids of the games Steam is running, shortcuts included."""
+    out = set()
+    for pid in os.listdir(proc):
+        if pid.isdigit():
+            try:
+                with open(f"{proc}/{pid}/cmdline", "rb") as f:
+                    args = f.read().split(b"\0")
+            except OSError:
+                continue
+            for game in SPECIAL.values():
+                program, flag = game["process"]
+                if flag in args and any(a.endswith(program) for a in args):
+                    out.add(game["appid"])
+            if b"SteamLaunch" in args:
+                out |= {a[6:].decode() for a in args if a.startswith(b"AppId=") and a[6:].isdigit()}
+    return out
+
+
+def steam_running():
+    return subprocess.run(["pgrep", "-x", "steam"], capture_output=True).returncode == 0
+
+
+def shortcut_games(shortcuts_vdf, root):
+    """The shortcuts whose program is in <root>/Games, and the SPECIAL ones:
+    {appid: (name, folders)}. Emulators, YARG and launchers outside that folder are left out: what they
+    need is not in one place."""
+    import vdf
+    try:
+        with open(shortcuts_vdf, "rb") as f:
+            items = vdf.binary_load(f)["shortcuts"].values()
+    except (OSError, KeyError, SyntaxError, ValueError):
+        return {}
+    out = {}
+    for s in items:
+        exe = str(s.get("Exe") or s.get("exe") or "")
+        m = re.match(r'"([^"]+)"|(\S+)', exe)
+        path = (m.group(1) or m.group(2)) if m else ""
+        appid = int(s.get("appid") or 0) & 0xFFFFFFFF
+        name = str(s.get("AppName") or s.get("appname") or "")
+        special = SPECIAL.get(os.path.basename(path))
+        if special and special["appid"] == str(appid):
+            out[str(appid)] = (name, special["folders"])
+            continue
+        if not appid or not path.startswith(f"{root}/Games/") or path.count("/") < f"{root}/Games/x/".count("/"):
+            continue
+        folder = path[len(f"{root}/Games/"):].split("/")[0]
+        if folder in ("..", "."):
+            continue
+        folders = [folder] + EXTRA_FOLDERS.get(folder, [])
+        out[str(appid)] = (name or folder, [f"Games/{f}" for f in folders])
+    return out
+
+
+def notify(title, body=""):
+    subprocess.run(["notify-send", "-a", "Games share", title, body], capture_output=True)
+
+
+def systemctl(*args, timeout=600):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def special_game(appid):
+    return next((g for g in SPECIAL.values() if g["appid"] == appid), {})
+
+
+def save_ignore(appid):
+    return SAVE_IGNORE + special_game(appid).get("ignore", ())
+
+
+def saves_dir(steam, appid):
+    if special_game(appid):
+        return os.path.join(HOME, special_game(appid)["saves"])
+    return f"{steam}/steamapps/compatdata/{appid}/pfx/drive_c/users/steamuser"
+
+
+# ------------------------------------------------------------------ desktop --
+
+class Server:
+    """Tells the laptop what runs here, and gives and takes shortcut saves."""
+
+    def __init__(self, c):
+        self.root = c.get("NAS_ROOT", "/wdblack_4TB")
+        self.hub = f"{self.root}/SteamLibrary/.omarchy-nas/offline"
+        self.sizes, self.sized, self.beat, self.last = {}, 0, 0, None
+        self.exchanged = {}
+
+    def folder_size(self, folder):
+        try:
+            return engine.scan(f"{self.root}/{folder}").total()
+        except engine.Unavailable:
+            return 0
+
+    def step(self):
+        apps = running_apps()
+        games = shortcut_games(self.shortcuts(), self.root)
+        now = time.time()
+        if now - self.sized > 6 * 3600 or set(games) != set(self.sizes):
+            self.sizes = {a: sum(self.folder_size(f) for f in folders) for a, (_, folders) in games.items()}
+            self.sized = now
+        report = {"running": sorted(apps), "steam": steam_running(), "sizes": self.sizes}
+        if report != self.last or now - self.beat > 60:
+            save(f"{self.hub}/pc.json", {**report, "time": now})
+            self.last, self.beat = report, now
+        if not apps:
+            self.apply_manifests()
+        wanted = {str(g.get("appid")) for g in load(f"{self.hub}/laptop.json", {}).get("games", [])}
+        for appid in games:
+            inbox = os.path.exists(f"{self.hub}/saves/{appid}/inbox/index.json")
+            if appid in wanted and appid not in apps and (inbox or now - self.exchanged.get(appid, 0) > 60):
+                self.exchanged[appid] = now
+                try:
+                    self.exchange_saves(appid)
+                except (OSError, ValueError, engine.Unavailable) as err:
+                    say(f"saves of {games[appid][0]}: {err}")
+
+    def shortcuts(self):
+        found = glob.glob(f"{STEAM}/userdata/[1-9]*/config/shortcuts.vdf")
+        return found[0] if len(found) == 1 else ""
+
+    def apply_manifests(self):
+        """A game the laptop updated: its files are here already; Steam learns
+        the new version from the manifest, which it only reads at start."""
+        for path in glob.glob(f"{self.hub}/manifests/appmanifest_*.acf"):
+            new = manifest(path)
+            if not new or os.path.basename(path) != f"appmanifest_{new['appid']}.acf":
+                os.unlink(path)
+                continue
+            target = f"{self.root}/{APPS}/{os.path.basename(path)}"
+            old = manifest(target)
+            if old and old["build"] >= new["build"]:
+                os.unlink(path)
+            elif not old or not steam_running():
+                if old:
+                    shutil.copy2(target, target + ".before-omarchy-nas")
+                write_text(target, new["text"])
+                os.unlink(path)
+                say(f"{new['name']}: now at the laptop's version")
+
+    def exchange_saves(self, appid):
+        """Mirror the prefix's user folder for the laptop to read, after taking
+        what it sent. A file played here since is not overwritten: the mirror
+        then shows the laptop both changed, and it asks."""
+        mine, box = saves_dir(STEAM, appid), f"{self.hub}/saves/{appid}"
+        if special_game(appid):
+            os.makedirs(mine, exist_ok=True)
+        if not os.path.isdir(mine):
+            os.makedirs(f"{box}/pc", exist_ok=True)  # never played here: no saves to wait for
+            return
+        index_path = f"{box}/inbox/index.json"
+        if os.path.exists(index_path):
+            with open(index_path) as f:
+                index = json.load(f)
+            backup = f"{STATE}/backups/{appid}/{time.strftime('%Y%m%d-%H%M%S')}"
+            for rel, item in index.items():
+                if engine.ignored(rel, save_ignore(appid)):
+                    continue
+                if item["stat"] is None:
+                    path = engine.safe_join(mine, rel)
+                    if engine.file_stat(path) == item["expect"]:
+                        os.makedirs(os.path.dirname(f"{backup}/{rel}"), exist_ok=True)
+                        shutil.move(path, f"{backup}/{rel}")
+                    continue
+                engine.copy_file(engine.safe_join(f"{box}/inbox/files", rel), engine.safe_join(mine, rel),
+                                 item["stat"], item["expect"], f"{backup}/{rel}")
+        mirror = f"{box}/pc"
+        os.makedirs(mirror, exist_ok=True)
+        want, have = engine.scan(mine, save_ignore(appid)), engine.scan(mirror, ())
+        for rel, st in want.items():
+            if have.get(rel) != st:
+                engine.copy_file(f"{mine}/{rel}", engine.safe_join(mirror, rel), st, have.get(rel))
+        for rel in have.keys() - want.keys():
+            os.unlink(engine.safe_join(mirror, rel))
+        if os.path.exists(index_path):
+            os.unlink(index_path)  # last: tells the laptop the mirror is current
+            shutil.rmtree(f"{box}/inbox/files", ignore_errors=True)
+
+
+# ------------------------------------------------------------------- laptop --
+
+def decide(mode, reachable, home, network, playing, waited, forced, left_home):
+    """What travel mode should do now: "on", "off", "ask" (the PC is off at
+    home), "close-game" or None.
+
+    home: this is the home network. network: there is one. waited: seconds
+    since the desktop last answered. forced: switched on by hand; it then
+    stays on until the laptop has been away and is back (left_home)."""
+    if mode == "travel":
+        return "off" if reachable and not playing and (not forced or left_home) else None
+    if reachable:
+        return None
+    if home:
+        return "ask"
+    if waited < (AWAY_AFTER if network else NO_NETWORK_AFTER):
+        return None
+    return "close-game" if playing else "on"
+
+
+class Client:
+    def __init__(self, c):
+        self.root = c.get("NAS_ROOT", "/wdblack_4TB")
+        self.server = c.get("NAS_SERVER", "").rstrip(".")
+        self.hub = f"{VIEW}/SteamLibrary/.omarchy-nas/offline"
+        self.games = load(f"{STATE}/games.json", {})
+        self.catalog = load(f"{STATE}/catalog.json", {})
+        self.mode = load(f"{STATE}/mode.json", {"mode": "home", "forced": False, "left": False})
+        self.lock = threading.RLock()
+        self.job = None
+        self.cancel = threading.Event()
+        self.worker = None
+        self.reachable = False
+        self.answered = time.monotonic()
+        self.asked = self.warned = False
+        self.scanned = {}
+        self.had_game = False
+        self.sync_soon = True
+        self.bound = None
+        self.space = (0, 0)
+
+    # -- state
+
+    def store(self):
+        with self.lock:
+            save(f"{STATE}/games.json", self.games)
+
+    def set(self, key, **fields):
+        with self.lock:
+            if key in self.games:
+                self.games[key].update(fields)
+                save(f"{STATE}/games.json", self.games)
+
+    def base_path(self, key, n):
+        return f"{STATE}/base/{key.replace(':', '-')}-{n}.json"
+
+    # -- network
+
+    def server_answers(self):
+        try:
+            addr = socket.getaddrinfo(self.server, 2049, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+            socket.create_connection(addr, timeout=3).close()
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def network():
+        """(gateway MACs, every neighbour's MAC, is there a default route)"""
+        def ip(*args):
+            try:
+                return json.loads(subprocess.run(["ip", "-j", *args], capture_output=True, text=True, timeout=5).stdout or "[]")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return []
+        gateways = {r.get("gateway") for r in ip("-4", "route", "show", "default")} - {None}
+        near = {n["dst"]: n["lladdr"] for n in ip("-4", "neigh")
+                if n.get("lladdr") and not {"FAILED", "INCOMPLETE"} & set(n.get("state", []))}
+        return {near[g] for g in gateways if g in near}, set(near.values()), bool(gateways)
+
+    def look_around(self):
+        self.reachable = self.server_answers()
+        gateways, near, network = self.network()
+        known = set(load(f"{STATE}/home.json", []))
+        if self.reachable:
+            self.answered = time.monotonic()
+            self.asked = self.warned = False
+            if self.mode["mode"] == "home" and gateways - known:
+                known |= gateways
+                save(f"{STATE}/home.json", sorted(known))
+        home = bool(known & near)
+        if self.mode["mode"] == "travel" and network and not home and not self.reachable and not self.mode["left"]:
+            self.mode["left"] = True
+            save(f"{STATE}/mode.json", self.mode)
+        return home, network
+
+    # -- Steam and travel mode
+
+    def stop_steam(self):
+        """True when Steam was running. It can hang on files of a share that is
+        gone, so away from home it is not asked forever."""
+        if not steam_running():
+            return False
+        subprocess.Popen(["steam", "-shutdown"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(60 if self.reachable else 30):
+            time.sleep(1)
+            if not steam_running():
+                return True
+        if self.reachable:
+            raise Later("Steam did not close")
+        subprocess.run(["pkill", "-KILL", "-x", "steam"])
+        time.sleep(2)
+        return True
+
+    @staticmethod
+    def start_steam():
+        subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit=steam-omarchy-nas-{time.time_ns()}",
+                        "steam", "-silent"], capture_output=True)
+
+    def travel(self, on, forced=False):
+        if running_apps():
+            raise Later("close the game first")
+        if on == (self.mode["mode"] == "travel"):
+            self.mode["forced"] = forced and on
+            save(f"{STATE}/mode.json", self.mode)
+            return
+        self.switching = True
+        try:
+            self.switch(on, forced)
+        finally:
+            self.switching = False
+
+    switching = False
+
+    def switch(self, on, forced):
+        had_steam = self.stop_steam()
+        try:
+            if on:
+                for d in ("common", "compatdata", "shadercache", "downloading"):
+                    os.makedirs(f"{STORE}/{APPS}/{d}", exist_ok=True)
+                for share in ("Games", "Launchers"):
+                    os.makedirs(f"{STORE}/{share}", exist_ok=True)
+                for tool in glob.glob(f"{DATA}/steam-tools/*/"):
+                    os.makedirs(f"{STORE}/{APPS}/common/{os.path.basename(tool[:-1])}", exist_ok=True)
+            else:
+                self.keep_new_games()
+            done = systemctl("start" if on else "stop", "omarchy-nas-travel.service")
+            if done.returncode:
+                raise Later(f"could not switch: {done.stderr.strip()[-200:]}")
+            self.mode = {"mode": "travel" if on else "home", "forced": forced, "left": False}
+            save(f"{STATE}/mode.json", self.mode)
+            self.answered = time.monotonic()
+            self.bound = None
+            self.sync_soon = True
+        finally:
+            if had_steam:
+                self.start_steam()
+        if on:
+            ready = [g["name"] for g in self.games.values() if g.get("ready") and g["kind"] != "tool"]
+            notify("Travel mode on", "Ready to play: " + (", ".join(ready) or "no downloaded games"))
+        else:
+            notify("Back home", "Playing from the desktop again; syncing your games")
+
+    def keep_new_games(self):
+        """Games installed in travel mode went into the store, which the
+        desktop's library covers at home: move them to Steam's own library."""
+        managed = {g["appid"] for g in self.games.values()}
+        for appid, m in manifests(f"{STORE}/{APPS}").items():
+            if appid in managed or TOOL_NAME.match(m["name"]):
+                continue
+            src, own = f"{STORE}/{APPS}", f"{STEAM}/steamapps"
+            if os.path.exists(f"{own}/common/{m['installdir']}") or not os.path.isdir(f"{src}/common/{m['installdir']}"):
+                continue
+            os.rename(f"{src}/common/{m['installdir']}", f"{own}/common/{m['installdir']}")
+            prefix = f"{DATA}/compatdata/{appid}"
+            if os.path.isdir(prefix) and not os.path.exists(f"{own}/compatdata/{appid}"):
+                os.rename(prefix, f"{own}/compatdata/{appid}")
+            os.rename(f"{src}/appmanifest_{appid}.acf", f"{own}/appmanifest_{appid}.acf")
+            say(f"{m['name']}: installed while away, moved to the laptop's own library")
+
+    # -- what can be downloaded
+
+    def refresh_catalog(self):
+        bundle = f"{VIEW}/SteamLibrary/.omarchy-nas/steam"
+        shared = manifests(f"{VIEW}/{APPS}")
+        if not shared:
+            raise engine.Unavailable("no games found on the desktop")
+        compat = load(f"{bundle}/steam.json", {}).get("compat", {})
+        sizes = load(f"{self.hub}/pc.json", {}).get("sizes", {})
+        out = {}
+        for appid, m in shared.items():
+            kind = "tool" if TOOL_NAME.match(m["name"]) else "steam"
+            out[f"{kind}:{appid}"] = {
+                "kind": kind, "appid": appid, "name": m["name"], "size": m["size"],
+                "folders": [f"{APPS}/common/{m['installdir']}"],
+                "tool": PROTON.get(compat.get(appid, {}).get("name", ""), "")}
+        for appid, (name, folders) in shortcut_games(f"{bundle}/shortcuts.vdf", self.root).items():
+            out[f"shortcut:{appid}"] = {"kind": "shortcut", "appid": appid, "name": name,
+                                        "size": int(sizes.get(appid, 0)), "folders": folders, "tool": ""}
+        # Steam's runtimes run from the laptop already; travel mode needs their manifests.
+        for m in shared.values():
+            if os.path.isdir(f"{DATA}/steam-tools/{m['installdir']}"):
+                write_text(f"{STORE}/{APPS}/appmanifest_{m['appid']}.acf", m["text"])
+        with self.lock:
+            self.catalog = out
+        save(f"{STATE}/catalog.json", out)
+
+    def laptop_only(self):
+        own = manifests(f"{STEAM}/steamapps")
+        shared = {g["appid"] for g in self.catalog.values()}
+        return {f"laptop:{a}": m for a, m in own.items() if a not in shared and not TOOL_NAME.match(m["name"])}
+
+    # -- space
+
+    def disk(self):
+        free = shutil.disk_usage(DATA if os.path.isdir(DATA) else HOME).free
+        try:
+            cache = shutil.disk_usage(CACHE_DIR).used if os.path.ismount(CACHE_DIR) else 0
+            ballast = os.stat(f"{CACHE_DIR}/omarchy-nas-ballast").st_size
+            cache = max(0, cache - ballast)
+        except OSError:
+            cache = 0
+        return free, cache
+
+    def make_room(self, need):
+        free, cache = self.disk()
+        write_text(f"{STATE}/reserve", f"{need}\n")
+        if free - need >= KEEP_FREE:
+            return
+        if free + cache - need < KEEP_FREE:
+            raise ValueError(f"needs {need // GB + 1} GB, only {max(0, free + cache - KEEP_FREE) // GB} GB available")
+        systemctl("start", "omarchy-nas-cache-space.service", timeout=1800)
+        if self.disk()[0] - need < KEEP_FREE:
+            raise Later("waiting for the cache to give back space")
+
+    # -- the sync itself
+
+    def pc(self):
+        return load(f"{self.hub}/pc.json", {})
+
+    def pc_free_for(self, appid):
+        """The desktop's service is alive and that game is not running there."""
+        pc = self.pc()
+        return time.time() - pc.get("time", 0) < PC_FRESH and appid not in pc.get("running", [])
+
+    def stop_job(self):
+        return self.cancel.is_set() or (self.mode["mode"] == "travel")
+
+    def sync_game(self, key, winner=None):
+        g = self.games[key]
+        appid, steam = g["appid"], g["kind"] in ("steam", "tool")
+        if appid in running_apps():
+            raise Later("waiting for the game to close")
+        if appid in self.pc().get("running", []):
+            raise Later("waiting: it is running on the PC")
+        shared = mine = None
+        mine_path = f"{STORE}/{APPS}/appmanifest_{appid}.acf"
+        pending = f"{self.hub}/manifests/appmanifest_{appid}.acf"
+        if steam:
+            shared, mine = manifest(f"{VIEW}/{APPS}/appmanifest_{appid}.acf"), manifest(mine_path)
+            if not shared:
+                raise Later("not installed on the PC any more")
+            if not whole(shared):
+                raise Later("waiting for Steam to finish updating it on the PC")
+            waiting = manifest(pending)
+            build = max(shared["build"], waiting["build"] if waiting else 0)
+            if not g.get("ready"):
+                winner = winner or "remote"
+            elif not mine or not whole(mine):
+                winner = "remote-only"
+            elif mine["build"] != build:
+                winner = "local" if mine["build"] > build else "remote"
+        elif not g.get("ready"):
+            winner = winner or "remote"
+
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        plans, bases = [], []
+        for n, folder in enumerate(g["folders"]):
+            local, remote = f"{STORE}/{folder}", f"{VIEW}/{folder}"
+            base = engine.load_base(self.base_path(key, n))
+            if not os.path.isdir(local):
+                if g.get("ready"):
+                    raise ValueError(f"{folder} is missing on the laptop; remove the game and download it again")
+                os.makedirs(local)
+            plan = engine.make_plan(base, engine.scan(local), engine.scan(remote))
+            engine.settle(plan, local, remote, winner, self.stop_job)
+            plans.append(plan)
+            bases.append(base)
+        os.makedirs(DATA, exist_ok=True)
+        once = engine.can_clone(DATA)
+        pull = sum(p.bytes("pull", b if once else None) for p, b in zip(plans, bases))
+        push = sum(p.bytes("push") for p in plans)
+        with self.lock:
+            self.job = {"key": key, "name": g["name"], "done": 0, "total": pull + push, "start": time.time(),
+                        "download": not g.get("ready")}
+        if pull:
+            self.make_room(pull)
+        if push and shutil.disk_usage(f"{VIEW}/{g['folders'][0]}").free - push < PC_KEEP_FREE:
+            raise ValueError("the PC's games disk is too full for the changes")
+
+        kept = [pull]
+
+        def progress(n):
+            self.job["done"] += n
+            rest = max(0, pull - self.job["done"])
+            if kept[0] - rest > 2 * GB:  # what is on disk needs no reserving
+                kept[0] = rest
+                write_text(f"{STATE}/reserve", f"{rest}\n")
+        left, conflicts, gone = [], 0, [0, 0]
+        for n, (folder, plan, base) in enumerate(zip(g["folders"], plans, bases)):
+            share = folder.split("/")[0]
+            left += engine.apply(
+                plan, f"{STORE}/{folder}", f"{VIEW}/{folder}", base,
+                save=lambda: save(self.base_path(key, n), base),
+                backup_local=f"{DATA}/backups/{key.replace(':', '-')}/{stamp}/{folder}" if g.get("ready") else None,
+                backup_remote=f"{VIEW}/{share}/.omarchy-nas-backups/{key.replace(':', '-')}/{stamp}/{folder}",
+                progress=progress, stop=self.stop_job, may_push=lambda: self.pc_free_for(appid))
+            conflicts += len(plan.conflicts)
+            gone[0] += len(plan.deleted_local)
+            gone[1] += len(plan.deleted_remote)
+        if left:
+            raise Later("some files changed or the PC is busy; trying again soon")
+        if steam and not conflicts:
+            now = manifest(f"{VIEW}/{APPS}/appmanifest_{appid}.acf")
+            if not now or now["text"] != shared["text"]:
+                self.sync_soon = True
+                raise Later("Steam changed it on the PC during the sync")
+            if winner == "local":
+                write_text(pending, mine["text"])
+            elif not mine or mine["build"] != shared["build"] or not whole(mine):
+                if not (mine and mine["build"] > shared["build"] and os.path.exists(pending)):
+                    write_text(mine_path, shared["text"])
+        size = sum(p.remote.total() + sum(v[0] for r, v in p.local.items() if r not in p.remote) for p in plans)
+        first = not g.get("ready")
+        self.set(key, ready=True, state="conflict" if conflicts else "synced", conflicts=conflicts,
+                 deleted=gone, note="", size=size, synced=time.time())
+        self.scanned[key] = time.monotonic()
+        if first and g["kind"] != "tool":
+            notify(f"{g['name']} is on the laptop", "It plays from the SSD from now on, here and away")
+        elif conflicts:
+            notify(f"{g['name']} changed on both PCs", "Choose which one to keep in the Games share widget")
+
+    def saves_ready(self, appid):
+        """The PC lays a game's saves out within seconds of hearing about it."""
+        if not os.path.isdir(f"{self.hub}/saves/{appid}/pc") and time.time() - self.pc().get("time", 0) < PC_FRESH:
+            raise Later("waiting for the saves from the PC")
+
+    def sync_saves(self, key, winner=None):
+        """A shortcut's saves, through the desktop's mirror of its own."""
+        g = self.games[key]
+        appid = g["appid"]
+        mine, box = saves_dir(STEAM, appid), f"{self.hub}/saves/{appid}"
+        mirror = f"{box}/pc"
+        base_path = self.base_path(key, "saves")
+        if special_game(appid) and os.path.isdir(mirror):
+            os.makedirs(mine, exist_ok=True)  # a prefix, instead, is Proton's to create
+        if not os.path.isdir(mine) or not os.path.isdir(mirror):
+            return
+        if os.path.exists(f"{box}/inbox/index.json"):
+            return  # the desktop has not taken the last ones yet
+        base = engine.load_base(base_path)
+        sent = load(f"{STATE}/sent/{appid}.json", {})
+        remote = engine.scan(mirror, ())
+        for rel, item in sent.items():
+            if remote.get(rel) == item["stat"]:
+                if item["stat"] is None:
+                    base.pop(rel, None)
+                else:
+                    base[rel] = [item["stat"], item["stat"]]
+        if sent:
+            save(base_path, base)
+            os.unlink(f"{STATE}/sent/{appid}.json")
+        local = engine.scan(mine, save_ignore(appid))
+        plan = engine.settle(engine.make_plan(base, local, remote), mine, mirror)
+        here, there = plan.push + plan.deleted_local, plan.pull + plan.deleted_remote
+        # A session is a set of files: games rotate numbered saves, so files
+        # changed on both sides mean two sessions even if none is the same.
+        if not winner and (plan.conflicts or (here and there)):
+            times = [max((v[1] for v in side.values()), default=0) // 10 ** 9 for side in (remote, local)]
+            if not g.get("save_conflict"):
+                notify(f"{g['name']} was played on both PCs", "Choose whose saves to keep in the Games share widget")
+            self.set(key, save_conflict={"pc": times[0], "laptop": times[1]})
+            return
+        for rel in plan.adopt:
+            base[rel] = [local[rel], remote[rel]]
+        for rel in plan.drop:
+            base.pop(rel, None)
+        save(base_path, base)
+        winner = winner or ("local" if here else "remote" if there else None)
+        kept = {"local": local, "remote": remote}.get(winner)
+        if kept is not None:
+            if not kept:
+                raise ValueError("the saves to keep are empty; nothing was changed")
+            changed = [r for r in kept if r not in plan.adopt and local.get(r) != remote.get(r)]
+            extra = [r for r in {"local": remote, "remote": local}[winner] if r not in kept]
+            (self.take_saves if winner == "remote" else self.send_saves)(
+                key, mine, box, base, base_path, local, remote, changed, extra)
+        self.set(key, save_conflict=None)
+
+    def take_saves(self, key, mine, box, base, base_path, local, remote, changed, extra):
+        backup = f"{DATA}/backups/{key.replace(':', '-')}/{time.strftime('%Y%m%d-%H%M%S')}/saves"
+        for rel in changed:
+            got = engine.copy_file(engine.safe_join(f"{box}/pc", rel), engine.safe_join(mine, rel), remote[rel],
+                                   local.get(rel), f"{backup}/{rel}")
+            if got is None:
+                raise Later("the saves changed during the sync")
+            base[rel] = [got, remote[rel]]
+        for rel in extra:
+            os.makedirs(os.path.dirname(f"{backup}/{rel}"), exist_ok=True)
+            os.replace(engine.safe_join(mine, rel), f"{backup}/{rel}")
+            base.pop(rel, None)
+        save(base_path, base)
+
+    def send_saves(self, key, mine, box, base, base_path, local, remote, changed, extra):
+        """The desktop's service puts them in place and backs up its own; the
+        base follows once its mirror shows it did (sent)."""
+        shutil.rmtree(f"{box}/inbox/files", ignore_errors=True)
+        index = {rel: {"stat": None, "expect": remote[rel]} for rel in extra}
+        for rel in changed:
+            if engine.copy_file(engine.safe_join(mine, rel), engine.safe_join(f"{box}/inbox/files", rel), local[rel], None) is None:
+                raise Later("the saves changed during the sync")
+            index[rel] = {"stat": local[rel], "expect": remote.get(rel)}
+        if index:
+            save(f"{STATE}/sent/{self.games[key]['appid']}.json", index)
+            save(f"{box}/inbox/index.json", index)
+
+    def prefix_conflicts(self):
+        """Steam games whose prefix changed on both PCs (omarchy-nas-prefixes)."""
+        out = {}
+        for path in glob.glob(f"{PREFIX_STATE}/*.conflict"):
+            appid = os.path.basename(path)[:-len(".conflict")]
+            try:
+                with open(path) as f:
+                    pc, laptop = (int(v) for v in f.read().split())
+                out[appid] = {"pc": pc, "laptop": laptop}
+            except (OSError, ValueError):
+                out[appid] = {"pc": 0, "laptop": 0}
+        return out
+
+    def resolve_prefix(self, appid, keep):
+        """The kept side replaces the other's user folder and registry as a
+        whole; the other side's are backed up first."""
+        if appid in running_apps() or not self.pc_free_for(appid):
+            raise Later("close the game on both PCs first")
+        sides = {"laptop": f"{DATA}/compatdata/{appid}/pfx", "pc": f"{PREFIX_VIEW}/{appid}/pfx"}
+        src, dst = sides[keep], sides["pc" if keep == "laptop" else "laptop"]
+        if not os.path.isdir(f"{src}/drive_c/users") or not os.path.isdir(f"{dst}/drive_c/users"):
+            raise ValueError("a prefix is missing; nothing was changed")
+        backup = f"{DATA}/backups/prefix-{appid}/{time.strftime('%Y%m%d-%H%M%S')}-{'pc' if keep == 'laptop' else 'laptop'}"
+        os.makedirs(backup)
+        only = ["--include=/drive_c/", "--include=/drive_c/users/***", "--include=/*.reg", "--exclude=*"]
+        flags = ["-a", "--no-specials", "--no-devices"]
+        mark = f"{PREFIX_STATE}/{appid}.synced"
+        subprocess.run(["rsync", *flags, *only, f"{dst}/", f"{backup}/"], check=True)
+        with open(mark + ".new", "w"):
+            pass
+        subprocess.run(["rsync", *flags, "--delete", *only, f"{src}/", f"{dst}/"], check=True)
+        os.replace(mark + ".new", mark)
+        os.unlink(f"{PREFIX_STATE}/{appid}.conflict")
+        say(f"{appid}: kept the {keep}'s saves; the others are in {backup}")
+
+    # -- commands from the widget
+
+    def download(self, key):
+        item = self.catalog.get(key)
+        if not item or item["kind"] == "tool":
+            raise ValueError("no such game on the PC")
+        keys = [key]
+        if item["tool"] and not manifest(f"{STEAM}/steamapps/appmanifest_{item['tool']}.acf"):
+            if f"tool:{item['tool']}" not in self.catalog:
+                raise ValueError("its Proton version is not installed on the PC")
+            keys.insert(0, f"tool:{item['tool']}")
+        with self.lock:
+            for k in keys:
+                if k not in self.games:
+                    self.games[k] = {**self.catalog[k], "ready": False, "state": "queued", "note": ""}
+        self.store()
+        self.report()  # the PC lays the saves out while the game downloads
+
+    def remove(self, key):
+        g = self.games.get(key)
+        if not g:
+            return
+        if self.mode["mode"] == "travel":
+            raise ValueError("remove it at home: changes made on the trip are not on the PC yet")
+        if g["appid"] in running_apps():
+            raise Later("close the game first")
+        if g.get("ready"):
+            self.sync_game(key)
+            if g["kind"] == "shortcut":
+                self.sync_saves(key)
+            if self.games[key]["state"] != "synced":
+                raise ValueError("choose which version to keep first")
+        with self.lock:
+            self.games[key]["state"] = "removing"
+            self.bind()
+        used = {f for k, o in self.games.items() if k != key for f in o["folders"]}
+        for n, folder in enumerate(g["folders"]):
+            if folder not in used:
+                self.delete_copy(folder)
+            if os.path.exists(self.base_path(key, n)):
+                os.unlink(self.base_path(key, n))
+        if g["kind"] != "shortcut":
+            path = f"{STORE}/{APPS}/appmanifest_{g['appid']}.acf"
+            if os.path.exists(path):
+                os.unlink(path)
+        with self.lock:
+            del self.games[key]
+        self.store()
+        tool = f"tool:{g.get('tool')}"
+        if tool in self.games and not any(o.get("tool") == g["tool"] for o in self.games.values()):
+            self.remove(tool)
+
+    def delete_copy(self, folder):
+        """Delete one downloaded folder, and only ever that."""
+        if not re.fullmatch(rf"(Games|Launchers|{APPS}/common)/[^/]+", folder) or folder.endswith(("/.", "/..")):
+            raise ValueError(f"refusing to delete {folder}")
+        path = f"{STORE}/{folder}"
+        if os.path.islink(path) or os.path.realpath(path) != os.path.join(os.path.realpath(STORE), folder):
+            raise ValueError(f"refusing to delete {folder}: not a plain folder in the store")
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+
+    def deletions(self, key, answer):
+        g = self.games[key]
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for n, folder in enumerate(g["folders"]):
+            local, remote = f"{STORE}/{folder}", f"{VIEW}/{folder}"
+            base = engine.load_base(self.base_path(key, n))
+            plan = engine.make_plan(base, engine.scan(local), engine.scan(remote))
+            if answer == "apply":
+                if plan.deleted_local and not self.pc_free_for(g["appid"]):
+                    raise Later("waiting: the PC is busy")
+                share = folder.split("/")[0]
+                tail = f"{key.replace(':', '-')}/{stamp}/{folder}"
+                engine.delete_files(plan.deleted_local, remote, 1, base, f"{VIEW}/{share}/.omarchy-nas-backups/{tail}")
+                engine.delete_files(plan.deleted_remote, local, 0, base, f"{DATA}/backups/{tail}")
+            else:  # keep: bring the files back to the side that lost them
+                for rel in plan.deleted_local + plan.deleted_remote:
+                    base.pop(rel, None)
+            save(self.base_path(key, n), base)
+        self.sync_game(key)
+
+    def copy_to_pc(self, key):
+        m = self.laptop_only().get(key)
+        if not m:
+            raise ValueError("no such game on the laptop")
+        appid, folder = m["appid"], f"{APPS}/common/{m['installdir']}"
+        if not whole(m):
+            raise Later("waiting for Steam to finish installing it")
+        if appid in running_apps():
+            raise Later("close the game first")
+        src, dst = f"{STEAM}/steamapps/common/{m['installdir']}", f"{VIEW}/{folder}"
+        base_file = self.base_path(f"steam:{appid}", 0)
+        base = engine.load_base(base_file)
+        os.makedirs(dst, exist_ok=True)
+        plan = engine.make_plan({}, engine.scan(src), engine.scan(dst))
+        engine.settle(plan, src, dst, "local", self.stop_job)
+        plan.pull = []
+        need = plan.bytes("push")
+        if shutil.disk_usage(dst).free - need < PC_KEEP_FREE:
+            raise ValueError(f"the PC's games disk has no room for {need // GB + 1} GB")
+        with self.lock:
+            self.job = {"key": key, "name": m["name"], "done": 0, "total": need, "start": time.time(), "download": False}
+
+        def progress(n):
+            self.job["done"] += n
+        if engine.apply(plan, src, dst, base, save=lambda: save(base_file, base), progress=progress,
+                        stop=self.stop_job, may_push=lambda: self.pc_free_for(appid)):
+            raise Later("some files changed; trying again soon")
+        prefix = f"{STEAM}/steamapps/compatdata/{appid}"
+        if os.path.isdir(f"{prefix}/pfx") and not os.path.exists(f"{PREFIX_VIEW}/{appid}"):
+            subprocess.run(["rsync", "-a", "--no-specials", "--no-devices", f"{prefix}/", f"{PREFIX_VIEW}/{appid}/"], check=True)
+        # From here on it is a downloaded game like the others, so it leaves
+        # Steam's own library: the same game in two libraries confuses Steam.
+        if running_apps():
+            raise Later("close the game first")
+        had_steam = self.stop_steam()
+        try:
+            os.makedirs(f"{STORE}/{APPS}/common", exist_ok=True)
+            os.rename(src, f"{STORE}/{folder}")
+            os.rename(f"{STEAM}/steamapps/appmanifest_{appid}.acf", f"{STORE}/{APPS}/appmanifest_{appid}.acf")
+            if os.path.isdir(prefix) and not os.path.exists(f"{DATA}/compatdata/{appid}"):
+                os.rename(prefix, f"{DATA}/compatdata/{appid}")
+                write_text(f"{PREFIX_STATE}/{appid}.synced", "")
+            write_text(f"{self.hub}/manifests/appmanifest_{appid}.acf", m["text"])
+            for _ in range(30):  # the desktop's service puts it in the library
+                if os.path.exists(f"{VIEW}/{APPS}/appmanifest_{appid}.acf"):
+                    break
+                time.sleep(1)
+            with self.lock:
+                self.games[f"steam:{appid}"] = {
+                    "kind": "steam", "appid": appid, "name": m["name"], "size": m["size"], "folders": [folder],
+                    "tool": "", "ready": True, "state": "synced", "note": "", "synced": time.time()}
+            self.store()
+        finally:
+            if had_steam:
+                self.start_steam()
+        notify(f"{m['name']} is on the PC", "It shows up there the next time its Steam starts")
+
+    # -- which copies play
+
+    def bind(self):
+        """At home a downloaded game covers the desktop's folder, but only
+        while both are the same version: otherwise Steam would update or start
+        the wrong one."""
+        want = []
+        if self.mode["mode"] == "home":
+            for g in self.games.values():
+                if not g.get("ready") or g["state"] in ("removing", "conflict") or g["kind"] == "tool":
+                    continue
+                if g["kind"] == "steam":
+                    a = manifest(f"{VIEW}/{APPS}/appmanifest_{g['appid']}.acf")
+                    b = manifest(f"{STORE}/{APPS}/appmanifest_{g['appid']}.acf")
+                    if not a or not b or a["flags"] != 4 or a["build"] != b["build"]:
+                        continue
+                want += g["folders"]
+        want = sorted(set(want))
+        if want != self.bound and self.mode["mode"] == "home":
+            write_text(f"{STATE}/binds", "".join(f"{w}\n" for w in want))
+            done = systemctl("start", "omarchy-nas-offline-binds.service")
+            if done.returncode:
+                raise Later(f"could not switch folders: {done.stderr.strip()[-200:]}")
+            self.bound = want
+
+    # -- the loop
+
+    def run_job(self, key, work):
+        def body():
+            try:
+                work()
+            except engine.Cancelled:
+                self.set(key, state="paused", note="stopped; it continues where it was")
+            except (Later, engine.Unavailable) as err:
+                self.set(key, note=str(err), state="waiting" if self.games.get(key, {}).get("ready") else "queued",
+                         retry=time.time() + 30)
+                say(f"{key}: {err}")
+            except (ValueError, OSError, subprocess.SubprocessError) as err:
+                self.set(key, note=str(err), state="error", retry=time.time() + 600)
+                say(f"{key}: failed: {err}")
+                notify("Games share", f"{self.games.get(key, {}).get('name', key)}: {err}")
+            finally:
+                with self.lock:
+                    self.job = None
+                if os.path.exists(f"{STATE}/reserve"):
+                    os.unlink(f"{STATE}/reserve")
+        self.cancel.clear()
+        self.worker = threading.Thread(target=body, daemon=True)
+        self.worker.start()
+
+    def busy(self):
+        return self.worker is not None and self.worker.is_alive()
+
+    def halt(self):
+        self.cancel.set()
+        if self.worker:
+            self.worker.join(60)
+        if self.busy():
+            raise Later("a file copy is still stopping")
+
+    def command(self, line):
+        """Run one queued command. False: not yet, keep it in the queue."""
+        what, key, arg = (line.split() + ["", ""])[:3]
+        if what == "cancel":
+            if self.job and self.job["key"] == key:
+                self.halt()
+            g = self.games.get(key)
+            if g and not g.get("ready"):
+                self.set(key, state="paused", note="stopped; it continues where it was")
+            return True
+        if what == "travel":
+            self.switching = True  # at once, so the widget shows the click landed
+            try:
+                self.halt()
+                self.travel(key == "on", forced=key == "on")
+            finally:
+                self.switching = False
+            return True
+        if what == "sync":
+            self.sync_soon = True
+            return True
+        if self.busy():
+            return False
+        home = self.mode["mode"] == "home" and self.reachable
+        if not home:
+            notify("Games share", "That needs the PC: try again at home with it on")
+            return True
+        if what == "download":
+            self.download(key)
+        elif what == "remove":
+            self.run_job(key, lambda: self.remove(key))
+        elif what == "copy-to-pc":
+            self.run_job(key, lambda: self.copy_to_pc(key))
+        elif what == "deletions" and arg in ("apply", "keep") and key in self.games:
+            self.run_job(key, lambda: self.deletions(key, arg))
+        elif what == "resolve" and arg in ("pc", "laptop"):
+            kind, _, appid = key.partition(":")
+            winner = "local" if arg == "laptop" else "remote"
+
+            def work():
+                if kind == "steam" and appid in self.prefix_conflicts():
+                    self.resolve_prefix(appid, arg)
+                g = self.games.get(key, {})
+                if g.get("save_conflict"):
+                    self.sync_saves(key, winner)
+                if g.get("conflicts"):
+                    self.sync_game(key, winner)
+            self.run_job(key, work)
+        return True
+
+    def queue(self):
+        for path in sorted(glob.glob(f"{STATE}/queue/*")):
+            try:
+                with open(path) as f:
+                    line = f.read().strip()
+                if not self.command(line):
+                    return
+            except (Later, engine.Unavailable) as err:
+                notify("Games share", str(err))
+            except (ValueError, OSError, KeyError, subprocess.SubprocessError) as err:
+                say(f"command failed: {err}")
+                notify("Games share", str(err))
+            os.unlink(path)
+
+    @staticmethod
+    def urgent(path):
+        """Travel mode and Cancel interrupt a running copy."""
+        try:
+            with open(path) as f:
+                return f.read().startswith(("travel", "cancel"))
+        except OSError:
+            return False
+
+    def next_sync(self):
+        now = time.monotonic()
+        for key, g in list(self.games.items()):
+            if g["state"] in ("paused", "removing") or g.get("retry", 0) > time.time():
+                continue
+            if g["state"] == "waiting":
+                return key
+            if g.get("ready") and not self.sync_soon and now - self.scanned.get(key, -RESCAN) < RESCAN:
+                continue
+            if g.get("ready") and self.sync_soon and self.scanned.get(key, -1) > self.soon_since:
+                continue
+            return key
+        self.sync_soon = False
+        return None
+
+    soon_since = 0
+
+    def step(self):
+        self.queue()
+        home, network = self.look_around()
+        playing = bool(running_apps())
+        act = decide(self.mode["mode"], self.reachable, home, network, playing,
+                     time.monotonic() - self.answered, self.mode["forced"], self.mode["left"])
+        self.pc_off = act == "ask"
+        if act == "ask" and not self.asked:
+            self.asked = True
+            notify("The desktop is off", "Turn on Travel mode in the Games share widget to play your downloaded games")
+        elif act == "close-game" and not self.warned:
+            self.warned = True
+            notify("The desktop is out of reach", "Close the game to switch to your downloaded games")
+        elif act in ("on", "off"):
+            self.halt()
+            self.travel(act == "on")
+        if self.had_game and not playing or (self.sync_soon and not self.soon_since):
+            self.sync_soon, self.soon_since = True, time.monotonic()
+        self.had_game = playing
+        if self.mode["mode"] == "home" and self.reachable and os.path.isdir(f"{VIEW}/{APPS}"):
+            if playing:
+                if self.busy() and not self.cancel.is_set():
+                    self.cancel.set()  # the link is the game's; the copy resumes later
+                    self.paused_for_game = self.job and self.job["key"]
+            elif not self.busy():
+                if self.paused_for_game:
+                    self.set(self.paused_for_game, state="queued", note="")
+                    self.paused_for_game = None
+                if time.monotonic() - self.catalog_time > 60:
+                    self.refresh_catalog()
+                    self.catalog_time = time.monotonic()
+                    self.report()
+                self.bind()
+                key = self.next_sync()
+                if key:
+                    if not self.games[key].get("ready"):
+                        self.set(key, state="downloading", note="")
+
+                    def work(k=key):
+                        self.sync_game(k)
+                        if self.games[k]["kind"] == "shortcut":
+                            self.saves_ready(self.games[k]["appid"])
+                            self.sync_saves(k)
+                    self.run_job(key, work)
+                else:
+                    self.soon_since = 0
+
+    paused_for_game = None
+    paced, samples = None, ()
+    pc_off = False
+    catalog_time = -3600
+
+    def report(self):
+        """For the desktop's widget and its save exchange."""
+        save(f"{self.hub}/laptop.json", {"time": time.time(), "games": [
+            {"appid": g["appid"], "name": g["name"], "state": g["state"], "size": g["size"]}
+            for g in self.games.values() if g["kind"] != "tool"]})
+
+    def pace(self, start, done, total):
+        """Bytes a second lately, and the seconds left at that speed (None: unknown)."""
+        now = time.monotonic()
+        if self.paced != start:
+            self.paced, self.samples = start, collections.deque()
+        self.samples.append((now, done))
+        while now - self.samples[0][0] > PACE_WINDOW and len(self.samples) > 2:
+            self.samples.popleft()
+        then, before = self.samples[0]
+        rate = int((done - before) / (now - then)) if now - then >= 3 else 0
+        return rate, math.ceil(max(0, total - done) / rate) if rate else None
+
+    def status(self):
+        with self.lock:
+            held = self.prefix_conflicts()
+            games = []
+            for key in sorted(self.catalog.keys() | self.games.keys(),
+                              key=lambda k: (k not in self.games, (self.games.get(k) or self.catalog[k])["name"].lower())):
+                g = self.games.get(key) or self.catalog[key]
+                if g["kind"] == "tool":
+                    continue
+                gone = g.get("deleted") or [0, 0]
+                games.append({
+                    "key": key, "name": g["name"], "size": g["size"], "state": g.get("state", "remote"),
+                    "ready": bool(g.get("ready")), "note": g.get("note", ""), "deleted": gone[0] + gone[1],
+                    "conflict": bool(g.get("conflicts")),
+                    "saves": g.get("save_conflict") or (held.get(g["appid"]) if g["kind"] == "steam" else None)})
+            for key, m in self.laptop_only().items():
+                games.append({"key": key, "name": m["name"], "size": m["size"], "state": "laptop", "ready": True,
+                              "note": "", "deleted": 0, "conflict": False, "saves": None})
+            free, cache = self.disk()
+            job = dict(self.job) if self.job else None
+        if job:
+            job["rate"], job["eta"] = self.pace(job.pop("start"), job["done"], job["total"])
+        return {"time": time.time(), "mode": self.mode["mode"], "reachable": self.reachable, "pc_off": self.pc_off,
+                "switching": self.switching,
+                "available": max(0, free + cache - KEEP_FREE), "job": job, "games": games}
+
+    def watch(self):
+        def publish():
+            while True:
+                try:
+                    save(STATUS, self.status())
+                except (OSError, engine.Unavailable, RuntimeError, KeyError) as err:
+                    say(f"status: {err}")
+                time.sleep(1)
+        threading.Thread(target=publish, daemon=True).start()
+        if self.mode["mode"] == "travel" and systemctl("is-active", "-q", "omarchy-nas-travel.service").returncode:
+            # A reboot brings the share's mounts back; go by where we are now.
+            self.mode["mode"] = "home"
+            if self.mode["forced"] or not self.server_answers():
+                self.travel(True, forced=self.mode["forced"])
+        while True:
+            try:
+                self.step()
+            except (Later, engine.Unavailable, OSError, ValueError, subprocess.SubprocessError) as err:
+                say(f"waiting: {err}")
+            for _ in range(20):  # a click in the widget does not wait for the next pass
+                if glob.glob(f"{STATE}/queue/*") and not self.busy():
+                    break
+                if any(self.urgent(p) for p in glob.glob(f"{STATE}/queue/*")):
+                    break
+                time.sleep(0.25)
+
+
+# --------------------------------------------------------------------- main --
+
+def enqueue(args):
+    if any(not re.fullmatch(r"[a-z0-9:-]+", a) for a in args):
+        sys.exit("omarchy-nas-offline: bad argument")
+    path = f"{STATE}/queue"
+    os.makedirs(path, exist_ok=True)
+    name = f"{time.time_ns()}"
+    with open(f"{STATE}/.{name}", "w") as f:
+        f.write(" ".join(args))
+    os.rename(f"{STATE}/.{name}", f"{path}/{name}")
+
+
+def main(argv):
+    usage = {"download": 1, "cancel": 1, "remove": 1, "copy-to-pc": 1, "travel": 1, "sync": 0, "resolve": 2, "deletions": 2}
+    if argv == ["status"]:
+        print(json.dumps(load(STATUS, {})))
+    elif argv == ["watch"]:
+        c = conf()
+        if c.get("NAS_ROLE") == "client":
+            Client(c).watch()
+        elif c.get("NAS_ROLE") == "server":
+            server = Server(c)
+            while True:
+                try:
+                    server.step()
+                except (OSError, ValueError, engine.Unavailable) as err:
+                    say(f"waiting: {err}")
+                time.sleep(10)
+        else:
+            sys.exit(f"omarchy-nas-offline: no role in {CONF}")
+    elif argv and usage.get(argv[0]) == len(argv) - 1:
+        enqueue(argv)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

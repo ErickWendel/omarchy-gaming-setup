@@ -4,6 +4,7 @@ import json
 import struct
 from pathlib import Path
 import unittest
+from unittest import mock
 
 BRIDGE = Path(__file__).parents[1] / "components/elgato-mk2/omarchy-elgato-mk2-bridge"
 
@@ -123,8 +124,8 @@ class DiscoveryTests(unittest.TestCase):
 
         class R:
             stdout = sample
-        self.bridge.subprocess.run = lambda *a, **k: R()
-        self.assertEqual(self.bridge._browse_mk2_host(), "192.168.0.88")
+        with mock.patch.object(self.bridge.subprocess, "run", lambda *a, **k: R()):
+            self.assertEqual(self.bridge._browse_mk2_host(), "192.168.0.88")
 
     def test_env_override_skips_discovery(self):
         self.bridge.os.environ["OMARCHY_ELGATO_MK2_HOST"] = "10.0.0.9"

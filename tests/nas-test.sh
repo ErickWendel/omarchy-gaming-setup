@@ -146,6 +146,32 @@ machine_json="$root/client.json" "$nas/nas.sh" install >/dev/null 2>&1 && fail "
 out=$(machine_json="$root/client.json" "$nas/nas.sh" dry-run)
 [[ $out == *desk.local* ]] || fail "client dry-run does not name the server"
 
+# ---- client install: a sparse cache image, the offline games units
+sed -e 's/"role": "server"/"role": "client"/' -e 's/"cache_gb": 10/"cache_gb": 10, "netdata_stream_key": "k"/' "$root/machine.json" >"$root/client2.json"
+client() {
+  env machine_json="$root/client2.json" OMARCHY_NAS_ROOTFS="$root/cfs" OMARCHY_NAS_AUR_ADD="$bin/pkg" \
+    OMARCHY_NAS_USER_UNIT_DIR="$root/cuser" OMARCHY_NAS_PLUGIN_DIR="$root/cplugin" OMARCHY_NAS_BOOKMARKS="$root/cbook" \
+    OMARCHY_NAS_HOME_LINK="$root/clink" OMARCHY_NAS_STATFS_LIB="$root/clib/a.so" OMARCHY_NAS_STATFS_LIB32="$root/clib/b.so" \
+    OMARCHY_NAS_TOOLS_DIR="$root/ctools" "$nas/nas.sh" "$@"
+}
+mkdir -p "$root/cfs/var/cache"
+out=$(client install 2>&1) || fail "client install failed: $out"
+image="$root/cfs/var/cache/omarchy-nas-fscache.img"
+[[ $(stat -c %s "$image") == $((10 * 1073741824)) ]] || fail "cache image has the wrong size"
+(($(stat -c '%b * %B' "$image") < 1073741824)) || fail "cache image takes its full size on disk"
+cunits="$root/cfs/etc/systemd/system"
+for unit in omarchy-nas-travel.service omarchy-nas-offline-binds.service omarchy-nas-cache-space.service omarchy-nas-cache-space.timer \
+  'run-omarchy\x2dnas-sync-SteamLibrary.mount' 'run-omarchy\x2dnas-sync-Games.mount'; do
+  [[ -f $cunits/$unit ]] || fail "$unit not written"
+done
+for u in omarchy-nas-prefixes.service omarchy-nas-offline-binds.service 'run-omarchy\x2dnas-lease.mount' 'run-omarchy\x2dnas-compatdata.mount' 'run-omarchy\x2dnas-sync-Games.mount'; do
+  grep -qF 'ConditionPathExists=!/run/omarchy-nas/travel' "$(find "$root" -type f | grep -F "/$u" | head -1)" || fail "$u would start in travel mode"
+done
+grep -q 'omarchy-nas-travel.service' "$root/cfs/etc/polkit-1/rules.d/50-omarchy-nas-offline.rules" || fail "polkit rule not written"
+[[ -f $root/cfs/usr/local/lib/omarchy-nas/omarchy_nas_sync.py && -f $root/cuser/omarchy-nas-offline.service ]] || fail "offline games service not installed"
+out=$(client install 2>&1)
+[[ $out != *Wrote* ]] || fail "second client install rewrote files: $out"
+
 # ---- local prefixes: copy, bind, upload while playing, pull desktop changes
 pf="$root/prefixes"; marks="$pf/mounts"
 lib="$pf/lib/steamapps"; desk="$pf/desktop-compatdata"
@@ -181,8 +207,67 @@ prefixes sync
 echo desktop >"$desk/100/pfx/save.dat"; touch -d "@$(( $(date +%s) + 30 ))" "$desk/100/pfx/user.reg" "$desk/100/pfx/save.dat"
 prefixes sync
 [[ $(cat "$pf/local/100/pfx/save.dat") == desktop ]] || fail "desktop changes not pulled"
+# Played on both sides since the last sync: neither is touched until the user chooses.
+sleep 1; echo trip >"$pf/local/100/pfx/save.dat"; touch -d "@$(( $(date +%s) + 60 ))" "$pf/local/100/pfx/save.dat"
+echo athome >"$desk/100/pfx/save.dat"; touch -d "@$(( $(date +%s) + 90 ))" "$desk/100/pfx/user.reg" "$desk/100/pfx/save.dat"
+prefixes sync; prefixes sync
+[[ $(cat "$pf/local/100/pfx/save.dat") == trip && $(cat "$desk/100/pfx/save.dat") == athome ]] || fail "conflicting prefix was merged"
+[[ $(wc -w <"$pf/state/100.conflict") == 2 ]] || fail "conflict not recorded with both times"
 prefixes stop
 grep -qxF "$lib/compatdata/100" "$marks" && fail "prefix still bound after stop"
+[[ $(cat "$desk/100/pfx/save.dat") == athome ]] || fail "conflicting prefix uploaded at stop"
+prefixes start
+[[ $(cat "$pf/local/100/pfx/save.dat") == trip ]] || fail "conflicting prefix replaced at start"
+grep -qxF "$lib/compatdata/100" "$marks" || fail "conflicting prefix not playable on the laptop"
+prefixes stop
+rm "$pf/state/100.conflict"
+# First played in travel mode: the prefix exists only on the laptop.
+mkdir -p "$pf/local/"{300,400,500}/pfx "$desk/400/pfx"; echo new >"$pf/local/300/pfx/save.dat"
+for id in 300 400 500; do : >"$pf/local/$id/pfx/user.reg"; : >"$lib/appmanifest_$id.acf"; done
+echo pc >"$desk/400/pfx/save.dat"; : >"$desk/400/pfx/user.reg"; echo trip >"$pf/local/400/pfx/save.dat"
+: >"$pf/state/500.synced"   # synced before and gone from the desktop: deleted there
+prefixes start
+[[ $(cat "$desk/300/pfx/save.dat") == new && -e $pf/state/300.synced ]] || fail "prefix made on a trip did not reach the desktop"
+grep -qxF "$lib/compatdata/300" "$marks" || fail "prefix made on a trip not bound at home"
+prefixes sync
+[[ -e $pf/state/400.conflict && $(cat "$pf/local/400/pfx/save.dat") == trip && $(cat "$desk/400/pfx/save.dat") == pc ]] \
+  || fail "two first prefixes were merged"
+[[ ! -e $desk/500 && -z $(find "$desk" -name '*.new') ]] || fail "a deleted prefix came back, or a part was left"
+prefixes stop
+
+# ---- offline games: real bind mounts, in a mount namespace of its own
+ns="$root/ns"; apps=SteamLibrary/steamapps
+mkdir -p "$ns/games/$apps/common/"{Ten,Runtime} "$ns/games/$apps/"{compatdata,shadercache} "$ns/games/Games/Mod" "$ns/games/Emulation" \
+  "$ns/data/offline/$apps/common/"{Ten,Runtime} "$ns/data/offline/$apps/"{compatdata,shadercache} "$ns/data/offline/Games/Mod" \
+  "$ns/data/compatdata/10" "$ns/data/shadercache" "$ns/data/steam-tools/Runtime" "$ns/state" "$ns/secret"
+echo pc >"$ns/games/$apps/common/Ten/f"; echo laptop >"$ns/data/offline/$apps/common/Ten/f"
+echo pc >"$ns/games/Games/Mod/f"; echo laptop >"$ns/data/offline/Games/Mod/f"
+echo save >"$ns/data/compatdata/10/f"; echo tool >"$ns/data/steam-tools/Runtime/f"
+ln -s "$ns/secret" "$ns/data/offline/Games/Link"; mkdir "$ns/games/Games/Link"
+printf 'NAS_ROLE=client\nNAS_SERVER=\nNAS_ROOT=%s\nNAS_SHARES="SteamLibrary Games Emulation"\nNAS_USER=root\n' "$ns/games" >"$ns/conf"
+cat >"$ns/run" <<EOF
+set -euo pipefail
+export PATH="$bin:\$PATH" OMARCHY_NAS_CONF="$ns/conf" OMARCHY_NAS_DATA="$ns/data" OMARCHY_NAS_OFFLINE_STATE="$ns/state" OMARCHY_NAS_TRAVEL_FLAG="$ns/run-flag/travel"
+is() { [[ \$(cat "$ns/games/\$1") == "\$2" ]] || { echo "\$1 is not the \$2's (\$3)"; exit 1; }; }
+h="$nas/omarchy-nas-offline-root"
+printf '%s\n' "$apps/common/Ten" Games/Link Games/../../secret /etc Games >"$ns/state/binds"
+"\$h" binds; is $apps/common/Ten/f laptop bound; is Games/Mod/f pc "not listed"
+! grep -qE "$ns/(secret|games/Games/Link)" /proc/self/mountinfo || { echo "a link or an outside path was mounted"; exit 1; }
+"\$h" binds; [[ \$(grep -c "common/Ten " /proc/self/mountinfo) == 1 ]] || { echo "bound twice"; exit 1; }
+mount --bind "$ns/data/steam-tools/Runtime" "$ns/games/$apps/common/Runtime"
+: >"$ns/state/binds"; "\$h" binds; is $apps/common/Runtime/f tool "at home"; is $apps/common/Ten/f pc unbound
+umount "$ns/games/$apps/common/Runtime"
+"\$h" travel-on; ! grep -q " $ns/data/offline/" <(cut -d" " -f5- /proc/self/mountinfo | sed 's/^/ /') || { echo "mounts leak into the store"; exit 1; }; [[ -e $ns/run-flag/travel ]] || { echo "no travel flag"; exit 1; }
+is $apps/common/Ten/f laptop travel; is Games/Mod/f laptop travel; is $apps/compatdata/10/f save travel; is $apps/common/Runtime/f tool travel
+"\$h" travel-off; [[ ! -e $ns/run-flag/travel ]] || { echo "travel flag left behind"; exit 1; }
+is $apps/common/Ten/f pc home; is Games/Mod/f pc home
+! grep -q "$ns/games" /proc/self/mountinfo || { echo "mounts left behind"; exit 1; }
+EOF
+if unshare -rm true 2>/dev/null; then
+  out=$(unshare -rm bash "$ns/run" 2>&1) || fail "offline mounts: $out"
+else
+  echo "SKIP: no user namespaces for the offline mounts test"
+fi
 
 # ---- free-space cache: builds, and answers like the real call
 if command -v cc >/dev/null; then

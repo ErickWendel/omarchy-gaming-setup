@@ -14,7 +14,10 @@ MATCH = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MATCH
 LOADER.exec_module(MATCH)
 
-sys.modules.setdefault("vdf", mock.Mock())
+try:
+    import vdf  # noqa: F401  other tests need the real one
+except ImportError:
+    sys.modules["vdf"] = mock.Mock()
 OPTIONS_SPEC = importlib.util.spec_from_file_location(
     "launch_options", ROOT / "configure_launch_options.py"
 )

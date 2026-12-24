@@ -26,7 +26,8 @@
     "shares": [
       "SteamLibrary",
       "Games",
-      "Emulation"
+      "Emulation",
+      "Launchers"
     ],
     "cache_gb": 400,
     "local_prefixes": true,
