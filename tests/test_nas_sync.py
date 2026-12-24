@@ -47,6 +47,39 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((self.lap / "data/a.pak").read_text(), "aaaa")
         self.assertTrue(self.sync().settled)
 
+    def test_hard_links_download_once(self):
+        def fake(src, dst):
+            Path(dst).write_bytes(Path(src).read_bytes())
+            return True
+        self.put(self.pc, "Data/a.pak", "aaaa")
+        (self.pc / "ModData").mkdir()
+        for name in ("a.pak", "again.pak"):
+            os.link(self.pc / "Data/a.pak", self.pc / "ModData" / name)
+        files = s.scan(str(self.pc))
+        self.assertEqual(files.total(), 4)
+        plan = s.make_plan({}, s.scan(str(self.lap)), files)
+        self.assertEqual((plan.bytes("pull"), plan.bytes("pull", {})), (12, 4))
+        moved = []
+        with mock.patch.object(s, "clone", side_effect=fake) as clone:
+            self.sync(progress=moved.append)
+            self.assertEqual((sum(moved), clone.call_count), (4, 2))
+            os.link(self.pc / "Data/a.pak", self.pc / "ModData/late.pak")
+            plan = s.make_plan(self.base, s.scan(str(self.lap)), s.scan(str(self.pc)))
+            self.assertEqual(plan.bytes("pull", self.base), 0)
+            # The laptop's copy changed: it no longer holds the PC's data.
+            for name in ("Data/a.pak", "ModData/a.pak", "ModData/again.pak"):
+                self.put(self.lap, name, "mine")
+            self.sync()
+        self.assertEqual((self.lap / "ModData/late.pak").read_text(), "aaaa")
+
+    def test_hard_links_are_copied_where_cloning_is_impossible(self):
+        self.put(self.pc, "a", "aaaa")
+        os.link(self.pc / "a", self.pc / "b")
+        with mock.patch.object(s, "clone", return_value=False):
+            self.sync()
+        self.assertEqual((self.lap / "b").read_text(), "aaaa")
+        self.assertTrue(self.sync().settled)
+
     def test_one_sided_changes_travel_both_ways(self):
         self.seeded()
         self.put(self.pc, "game.exe", "v2")

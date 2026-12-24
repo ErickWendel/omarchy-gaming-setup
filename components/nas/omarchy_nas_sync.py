@@ -15,14 +15,17 @@ Nothing is overwritten halfway: files are copied beside their target and
 renamed over it, and a target that changed after it was scanned is left for the
 next pass. A folder that cannot be read raises; it never counts as empty.
 """
+import fcntl
 import fnmatch
 import hashlib
 import json
 import os
 import stat
+import tempfile
 
 PART = ".omarchy-nas-part-"
 CHUNK = 4 * 1024 * 1024
+FICLONE = 0x40049409
 # Written by the games on every run and useless on the other machine.
 IGNORE = ("*.log", "*.dxvk-cache", "*.tmp", "*.dmp", "crash_logs/*", "*/crash_logs/*", PART + "*", "*/" + PART + "*")
 
@@ -40,9 +43,22 @@ def ignored(rel, patterns):
     return any(fnmatch.fnmatchcase(low, p.lower()) for p in patterns)
 
 
+class Files(dict):
+    """{relative path: [size, mtime_ns]}. inodes: the same for the files that
+    are hard links, so data stored once is counted and downloaded once (a mod
+    manager's folder of links to the game is three times the game otherwise)."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.inodes = {}
+
+    def total(self):
+        return sum(v[0] for v in {self.inodes.get(r, r): v for r, v in self.items()}.values())
+
+
 def scan(top, patterns=IGNORE):
-    """{relative path: [size, mtime_ns]} of the regular files under top."""
-    out = {}
+    """The regular files under top, as Files."""
+    out = Files()
 
     def walk(path, prefix):
         try:
@@ -58,6 +74,8 @@ def scan(top, patterns=IGNORE):
                 elif e.is_file(follow_symlinks=False) and not ignored(rel, patterns):
                     st = e.stat(follow_symlinks=False)
                     out[rel] = [st.st_size, st.st_mtime_ns]
+                    if st.st_nlink > 1:
+                        out.inodes[rel] = st.st_ino
         except OSError as err:
             raise Unavailable(f"cannot read {path}: {err.strerror}") from err
 
@@ -73,6 +91,25 @@ def file_stat(path):
     except OSError as err:
         raise Unavailable(f"cannot read {path}: {err.strerror}") from err
     return [st.st_size, st.st_mtime_ns] if stat.S_ISREG(st.st_mode) else ["not a file", 0]
+
+
+def clone(src, dst):
+    """Make dst share src's blocks (btrfs, XFS). Unlike a hard link, a later
+    write to one does not reach the other. False where it is not possible."""
+    try:
+        with open(src, "rb") as fs, open(dst, "wb") as fd:
+            fcntl.ioctl(fd, FICLONE, fs.fileno())
+        return True
+    except OSError:
+        return False
+
+
+def can_clone(folder):
+    with tempfile.NamedTemporaryFile(prefix=PART, dir=folder) as a, \
+            tempfile.NamedTemporaryFile(prefix=PART, dir=folder) as b:
+        a.write(b"x" * 4096)
+        a.flush()
+        return clone(a.name, b.name)
 
 
 def same_content(a, b, stop=lambda: False):
@@ -97,9 +134,22 @@ class Plan:
         self.conflicts, self.adopt, self.drop = [], [], []
         self.local, self.remote = {}, {}
 
-    def bytes(self, side):
-        rels, src = (self.pull, self.remote) if side == "pull" else (self.push, self.local)
-        return sum(src[r][0] for r in rels)
+    def held(self, base):
+        """{desktop inode: a local file that already has its data}"""
+        inodes = getattr(self.remote, "inodes", {})
+        return {i: r for r, i in inodes.items()
+                if r in base and r in self.local and base[r] == [self.local[r], self.remote[r]]}
+
+    def bytes(self, side, base=None):
+        """What the copies take. With a base, hard links of the desktop count
+        once, or not at all when the laptop has the data: apply clones them."""
+        if side == "push":
+            return sum(self.local[r][0] for r in self.push)
+        if base is None:
+            return sum(self.remote[r][0] for r in self.pull)
+        inodes, held = getattr(self.remote, "inodes", {}), self.held(base)
+        once = {inodes.get(r, r): self.remote[r][0] for r in self.pull}
+        return sum(size for i, size in once.items() if i not in held)
 
     @property
     def settled(self):
@@ -176,15 +226,17 @@ def safe_join(top, rel):
     return path
 
 
-def copy_file(src, dst, want_src, want_dst, backup=None, progress=lambda n: None, stop=lambda: False):
+def copy_file(src, dst, want_src, want_dst, backup=None, progress=lambda n: None, stop=lambda: False, twin=None):
     """Copy src over dst and return dst's new [size, mtime], or None when
-    either side is no longer what the plan saw. An interrupted copy resumes."""
+    either side is no longer what the plan saw. An interrupted copy resumes.
+    twin: a file beside dst with the same data, cloned instead when possible."""
     tag = hashlib.sha1(f"{os.path.basename(dst)}|{want_src}".encode()).hexdigest()[:20]
     part = os.path.join(os.path.dirname(dst), PART + tag)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if file_stat(src) != want_src:
         return None
     done = 0
+    cloned = bool(twin) and clone(twin, part) and os.path.getsize(part) == want_src[0]
     try:
         done = os.lstat(part).st_size
     except FileNotFoundError:
@@ -192,7 +244,7 @@ def copy_file(src, dst, want_src, want_dst, backup=None, progress=lambda n: None
     if done > want_src[0]:
         os.unlink(part)
         done = 0
-    progress(done)
+    progress(0 if cloned else done)
     with open(src, "rb") as fs, open(part, "ab") as fd:
         fs.seek(done)
         while True:
@@ -243,11 +295,12 @@ def apply(plan, local_dir, remote_dir, base, save=lambda: None, backup_local=Non
           progress=lambda n: None, stop=lambda: False, may_push=lambda: True):
     """Run a settled plan, updating base file by file. Returns the files left
     for the next pass (they changed meanwhile, or the desktop was busy)."""
-    left = []
+    left, inodes = [], getattr(plan.remote, "inodes", {})
     for rel in plan.drop:
         base.pop(rel, None)
     for rel in plan.adopt:
         base[rel] = [plan.local[rel], plan.remote[rel]]
+    held = plan.held(base)
     try:
         for n, (rel, pull) in enumerate([(r, True) for r in plan.pull] + [(r, False) for r in plan.push]):
             if stop():
@@ -258,12 +311,19 @@ def apply(plan, local_dir, remote_dir, base, save=lambda: None, backup_local=Non
             src_dir, dst_dir = (remote_dir, local_dir) if pull else (local_dir, remote_dir)
             src_map, dst_map = (plan.remote, plan.local) if pull else (plan.local, plan.remote)
             backups = backup_local if pull else backup_remote
+            twin = held.get(inodes.get(rel)) if pull else None
+            if twin and (plan.remote[twin] != plan.remote[rel] or
+                         file_stat(safe_join(local_dir, twin)) != base[twin][0]):
+                twin = None
             got = copy_file(safe_join(src_dir, rel), safe_join(dst_dir, rel), src_map[rel], dst_map.get(rel),
-                            os.path.join(backups, rel) if backups else None, progress, stop)
+                            os.path.join(backups, rel) if backups else None, progress, stop,
+                            os.path.join(local_dir, twin) if twin else None)
             if got is None:
                 left.append(rel)
                 continue
             base[rel] = [got, src_map[rel]] if pull else [src_map[rel], got]
+            if pull and rel in inodes:
+                held[inodes[rel]] = rel
             if n % 200 == 199:
                 save()
     finally:

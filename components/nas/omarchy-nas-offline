@@ -237,7 +237,7 @@ class Server:
 
     def folder_size(self, folder):
         try:
-            return sum(v[0] for v in engine.scan(f"{self.root}/{folder}").values())
+            return engine.scan(f"{self.root}/{folder}").total()
         except engine.Unavailable:
             return 0
 
@@ -610,7 +610,10 @@ class Client:
             engine.settle(plan, local, remote, winner, self.stop_job)
             plans.append(plan)
             bases.append(base)
-        pull, push = (sum(p.bytes(s) for p in plans) for s in ("pull", "push"))
+        os.makedirs(DATA, exist_ok=True)
+        once = engine.can_clone(DATA)
+        pull = sum(p.bytes("pull", b if once else None) for p, b in zip(plans, bases))
+        push = sum(p.bytes("push") for p in plans)
         with self.lock:
             self.job = {"key": key, "name": g["name"], "done": 0, "total": pull + push, "start": time.time(),
                         "download": not g.get("ready")}
@@ -651,7 +654,7 @@ class Client:
             elif not mine or mine["build"] != shared["build"] or not whole(mine):
                 if not (mine and mine["build"] > shared["build"] and os.path.exists(pending)):
                     write_text(mine_path, shared["text"])
-        size = sum(v[0] for p in plans for v in ({**p.remote, **p.local}).values())
+        size = sum(p.remote.total() + sum(v[0] for r, v in p.local.items() if r not in p.remote) for p in plans)
         first = not g.get("ready")
         self.set(key, ready=True, state="conflict" if conflicts else "synced", conflicts=conflicts,
                  deleted=gone, note="", size=size, synced=time.time())
