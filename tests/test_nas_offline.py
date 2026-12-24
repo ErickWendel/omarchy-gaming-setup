@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -82,6 +83,171 @@ class Offline(unittest.TestCase):
         self.c.refresh_catalog()
         shown = {g["name"] for g in self.c.status()["games"]}
         self.assertEqual(shown, {"Ten", "Mod Game"})
+
+    def emulated(self):
+        """A PS2 game with a texture pack, two SNES games, and their saves."""
+        pc = self.pc / "Emulation"
+        sector = lambda data: data.ljust(2048, b"\0")
+        record = lambda name, at, size: bytes([33 + len(name) + 1, 0]) + at.to_bytes(4, "little") + bytes(4) + \
+            size.to_bytes(4, "little") + bytes(18) + bytes([len(name)]) + name + b"\0"
+        cnf = b"BOOT2 = cdrom0:\\SLUS_213.55;1\r\n"
+        iso = pc / "roms/ps2/Midnight's Club.iso"
+        self.put(iso, "")
+        iso.write_bytes(bytes(16 * 2048) + sector(b"\1CD001" + bytes(150) + record(b"\0", 17, 2048)) +
+                        sector(record(b"SYSTEM.CNF;1", 18, len(cnf))) + sector(cnf))
+        self.put(pc / "storage/pcsx2/textures/SLUS-21355/a.dds", "tex")
+        self.put(pc / "bios/ps2.bin", "bios")
+        self.put(pc / "bios/eden/firmware", "big")
+        self.put(pc / "saves/pcsx2/saves/Mcd001.ps2", "card1")
+        self.put(pc / "saves/pcsx2/states/a.p2s", "state1")
+        (pc / "saves/pcsx2/empty").mkdir()
+        for name in ("Mario", "Metroid"):
+            self.put(pc / f"roms/snes/{name}.zip", name)
+        self.put(pc / "tools/launchers/retroarch.sh", "run")
+        self.put(pc / "saves/retroarch/saves/Mario.srm", "m1")
+        root = str(self.pc)
+        path = self.hub.parent / "steam/shortcuts.vdf"
+        launcher = f'"{root}/Emulation/tools/launchers/retroarch.sh" -L /snes.so'
+        path.write_bytes(vdf.binary_dumps({"shortcuts": {
+            "0": {"appid": 20, "AppName": "Midnight", "Exe": '"/home/x/.local/bin/omarchy-pcsx2"',
+                  "LaunchOptions": f'-batch "{iso}"'},
+            "1": {"appid": 21, "AppName": "Mario", "Exe": f'{launcher} "{root}/Emulation/roms/snes/Mario.zip"'},
+            "2": {"appid": 22, "AppName": "Metroid", "Exe": f'{launcher} "{root}/Emulation/roms/snes/Metroid.zip"'},
+            "3": {"appid": 23, "AppName": "Gone", "Exe": f'{launcher} "{root}/Emulation/roms/snes/Gone.zip"'}}}))
+        server = self.m.Server({"NAS_ROOT": root})
+        server.shortcuts = lambda: str(path)
+        server.step()
+        self.c.refresh_catalog()
+
+    def take(self, key):
+        """Download with whatever comes along, as the loop would."""
+        self.c.download(key)
+        for k in list(self.c.games):
+            self.c.sync_game(k)
+
+    def click(self, *lines):
+        for n, line in enumerate(lines):
+            self.put(Path(self.m.STATE) / f"queue/{self.clock}{n}", line)
+        self.c.queue()
+
+    def test_a_download_clicked_during_another_is_scheduled(self):
+        done = threading.Event()
+        self.c.reachable = True
+        self.c.run_job("shortcut:7", done.wait, copying=True)
+        self.click("remove steam:10", "download steam:10", "download shortcut:7")
+        self.assertEqual({k: g["state"] for k, g in self.c.games.items()}, {"shortcut:7": "queued"})
+        self.assertEqual(len(self.c.deferred), 2)  # the removal, and the download after it
+        self.assertFalse(any(self.c.urgent(p) for p in self.c.deferred))
+        done.set()
+        self.c.worker.join()
+        self.c.run_job("steam:10", threading.Event().wait)  # a removal, say
+        self.click("download steam:10")
+        self.assertNotIn("steam:10", self.c.games)
+
+    def test_a_paused_download_resumes(self):
+        self.c.reachable = True
+        self.click("download steam:10", "cancel steam:10")
+        self.assertEqual(self.c.games["steam:10"]["state"], "paused")
+        self.assertIsNone(self.c.next_sync())
+        self.click("download steam:10")
+        self.assertEqual((self.c.games["steam:10"]["state"], self.c.next_sync()), ("queued", "steam:10"))
+
+    def test_emulated_games_are_listed_one_by_one(self):
+        self.emulated()
+        shown = {g["name"]: (g["console"], g["size"]) for g in self.c.status()["games"] if g["console"]}
+        self.assertEqual(set(shown), {"Midnight", "Mario", "Metroid"})
+        self.assertEqual(shown["Mario"], ("Super Nintendo", 5))
+        self.assertEqual(self.c.catalog["rom:20"]["folders"],
+                         ["Emulation/roms/ps2/Midnight's Club.iso", "Emulation/storage/pcsx2/textures/SLUS-21355"])
+
+    def test_one_emulated_game_brings_what_it_needs_and_nothing_else(self):
+        self.emulated()
+        self.take("rom:20")
+        got = self.store / "Emulation"
+        files = {str(p.relative_to(got)) for p in got.rglob("*") if p.is_file()}
+        self.assertEqual(files, {"roms/ps2/Midnight's Club.iso", "storage/pcsx2/textures/SLUS-21355/a.dds", "bios/ps2.bin",
+                                 "saves/pcsx2/saves/Mcd001.ps2", "saves/pcsx2/states/a.p2s"})
+        self.assertTrue((got / "saves/pcsx2/empty").is_dir())
+        self.c.bind()
+        self.assertEqual(self.c.bound, [])  # at home it plays from the PC
+        self.assertNotIn("PlayStation 2 saves", [g["name"] for g in self.c.status()["games"]])
+
+    def test_emulator_saves_from_the_trip_reach_the_pc(self):
+        self.emulated()
+        self.take("rom:20")
+        got, pc = self.store / "Emulation", self.pc / "Emulation"
+        self.put(got / "saves/pcsx2/saves/Mcd001.ps2", "trip")
+        self.put(got / "saves/pcsx2/states/new.p2s", "new")
+        (got / "saves/pcsx2/states/a.p2s").unlink()
+        self.put(got / "bios/ps2.bin", "changed by the emulator")
+        self.heartbeat(running=["emu-pcsx2"])
+        with self.assertRaises(self.m.Later):
+            self.c.sync_game("emu:pcsx2")
+        self.assertEqual((pc / "saves/pcsx2/saves/Mcd001.ps2").read_text(), "card1")
+        self.heartbeat()
+        self.c.sync_game("emu:pcsx2")
+        self.assertEqual((pc / "saves/pcsx2/saves/Mcd001.ps2").read_text(), "trip")
+        self.assertEqual((pc / "saves/pcsx2/states/new.p2s").read_text(), "new")
+        self.assertFalse((pc / "saves/pcsx2/states/a.p2s").exists())
+        self.assertEqual({p.read_text() for p in (pc / ".omarchy-nas-backups").rglob("*") if p.is_file()}, {"card1", "state1"})
+        self.assertEqual((pc / "bios/ps2.bin").read_text(), "bios")
+        self.assertEqual((got / "bios/ps2.bin").read_text(), "bios")
+
+    def test_emulator_saves_changed_on_both_ask_first(self):
+        self.emulated()
+        self.take("rom:20")
+        got, pc = self.store / "Emulation/saves/pcsx2", self.pc / "Emulation/saves/pcsx2"
+        self.put(got / "saves/Mcd001.ps2", "trip")
+        self.put(pc / "saves/Mcd001.ps2", "home")
+        self.put(pc / "states/a.p2s", "state2")
+        self.c.sync_game("emu:pcsx2")
+        self.assertEqual((got / "states/a.p2s").read_text(), "state2")  # not in dispute
+        self.assertEqual(((got / "saves/Mcd001.ps2").read_text(), (pc / "saves/Mcd001.ps2").read_text()), ("trip", "home"))
+        entry = next(g for g in self.c.status()["games"] if g["key"] == "emu:pcsx2")
+        self.assertTrue(entry["saves"]["pc"] and entry["saves"]["laptop"])
+        with self.assertRaises(ValueError):
+            self.c.remove("rom:20")
+        self.assertTrue((self.store / "Emulation/roms/ps2/Midnight's Club.iso").exists())
+        self.c.sync_sets("emu:pcsx2", "local")
+        self.assertEqual((pc / "saves/Mcd001.ps2").read_text(), "trip")
+        self.assertIsNone(self.c.games["emu:pcsx2"]["save_conflict"])
+
+    def test_numbered_saves_are_one_unit(self):
+        self.emulated()
+        self.c.games["emu:ryujinx"] = {"kind": "emu", "appid": "emu-ryujinx", "name": "Switch", "folders": [], "ready": True}
+        got, pc = self.store / "Emulation/saves/ryujinx", self.pc / "Emulation/saves/ryujinx"
+        self.put(pc / "saves/0001/0/f", "a")
+        self.c.sync_sets("emu:ryujinx")
+        self.put(got / "saves/0002/0/f", "trip")
+        self.put(pc / "saves/0001/0/f", "home")
+        self.c.sync_sets("emu:ryujinx")
+        self.assertTrue(self.c.games["emu:ryujinx"]["save_conflict"])
+        self.assertFalse((pc / "saves/0002/0/f").exists())
+        self.c.sync_sets("emu:ryujinx", "remote")
+        self.assertEqual([p.read_text() for p in got.rglob("*") if p.is_file()], ["home"])
+
+    def test_the_last_game_of_an_emulator_takes_its_files_along(self):
+        self.emulated()
+        self.take("rom:21")
+        self.take("rom:22")
+        self.put(self.store / "Emulation/saves/retroarch/saves/Metroid.srm", "trip")
+        self.c.remove("rom:21")
+        self.assertFalse((self.store / "Emulation/roms/snes/Mario.zip").exists())
+        self.assertTrue((self.store / "Emulation/bios/ps2.bin").exists())
+        self.c.remove("rom:22")
+        self.assertFalse((self.store / "Emulation").exists())
+        self.assertEqual((self.c.games, list(Path(self.m.STATE).glob("base/*"))), ({}, []))
+        self.assertEqual((self.pc / "Emulation/saves/retroarch/saves/Metroid.srm").read_text(), "trip")
+        self.assertTrue((self.pc / "Emulation/roms/snes/Mario.zip").exists())
+
+    def test_running_emulators_are_seen_however_they_started(self):
+        m = load("omarchy-nas-offline")
+        for pid, (args, comm) in enumerate([(b"/run/omarchy-pcsx2-tmp/x/AppRun\0-batch", "AppRun"), (b"ld.so\0x", "rpcs3"), (b"vim\0", "vim")]):
+            proc = self.dir / f"proc/{pid}"
+            proc.mkdir(parents=True)
+            (proc / "cmdline").write_bytes(args)
+            (proc / "comm").write_text(comm + "\n")
+        self.assertEqual(m.running_apps(str(self.dir / "proc")), {"emu-pcsx2", "emu-rpcs3"})
 
     def test_speed_and_time_left_follow_the_last_seconds(self):
         with mock.patch.object(self.m.time, "monotonic") as clock:

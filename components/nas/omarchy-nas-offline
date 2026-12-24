@@ -3,7 +3,7 @@
 
   omarchy-nas-offline watch                       the user service, on both PCs
   omarchy-nas-offline status                      what the bar widget shows, as JSON
-  omarchy-nas-offline download|cancel|remove KEY  KEY: steam:<appid>, shortcut:<appid>
+  omarchy-nas-offline download|cancel|remove KEY  KEY: steam:<appid>, shortcut:<appid>, rom:<appid>
   omarchy-nas-offline resolve KEY pc|laptop       settle a conflict, keep a backup
   omarchy-nas-offline deletions KEY apply|keep    repeat deletions on the other PC
   omarchy-nas-offline copy-to-pc KEY              a game installed while away
@@ -70,6 +70,30 @@ SPECIAL = {
                    "saves": ".local/share/vodka/data", "process": (b"vodka.exe", b"--execute"),
                    "ignore": ("*/settings.ini*", "*/nr-session.owner")},
 }
+# Emulators whose games can be downloaded. The first game of one brings "folders"
+# (only ever copied from the PC) and "saves", which sync both ways. Files of one
+# "unit" belong together, so they never come from two different PCs; by default
+# every file is its own. "make": folders the emulator expects, never synced.
+EMULATORS = {
+    "pcsx2": {"program": "omarchy-pcsx2", "name": "PlayStation 2 saves", "folders": ["Emulation/bios"],
+              "saves": ["Emulation/saves/pcsx2", "Emulation/storage/pcsx2/snaps"],
+              "make": ["Emulation/storage/pcsx2/cache", "Emulation/storage/pcsx2/covers", "Emulation/storage/pcsx2/textures",
+                       "Emulation/storage/pcsx2/omarchy-shared-settings"]},
+    "retroarch": {"program": "retroarch.sh", "name": "RetroArch saves", "folders": ["Emulation/bios", "Emulation/tools/launchers"],
+                  "saves": ["Emulation/saves/retroarch"], "make": []},
+    # Numbered saves and the index of them: one unit.
+    "ryujinx": {"program": "ryujinx.sh", "name": "Nintendo Switch saves", "unit": r"",
+                "folders": ["Emulation/tools/launchers", "Emulation/storage/ryujinx/games"],
+                "saves": ["Emulation/saves/ryujinx"], "make": []},
+    # A save or a trophy set is a folder.
+    "rpcs3": {"program": "rpcs3.sh", "name": "PlayStation 3 saves", "unit": r"home/\d+/(savedata|trophy)/[^/]+/",
+              "folders": ["Emulation/tools/launchers"], "saves": ["Emulation/storage/rpcs3/dev_hdd0"], "make": []},
+}
+CONSOLES = {"n64": "Nintendo 64", "ps2": "PlayStation 2", "ps3": "PlayStation 3", "snes": "Super Nintendo", "switch": "Nintendo Switch"}
+EMU_FOLDERS = {f for e in EMULATORS.values() for f in e["folders"] + e["saves"] + e["make"]}
+ROM_FOLDER = re.compile(r"Emulation/(roms/[^/]+|storage/pcsx2/textures)/(?!\.\.?$)[^/]+")
+# eden: another emulator's firmware, 340 MB. locks: rpcs3's, of the running PC.
+EMU_IGNORE = engine.IGNORE + ("eden/*", "*locks/*")
 # Per-machine graphics settings and rubbish inside a shortcut's prefix.
 SAVE_IGNORE = engine.IGNORE + (
     "*/temp/*", "*/hardwaresettings/*", "*/tasystemsettings.ini", "*/fifasetup.ini", "*/fc_setup.ini",
@@ -152,7 +176,8 @@ def write_text(path, text):
 
 
 def running_apps(proc="/proc"):
-    """App ids of the games Steam is running, shortcuts included."""
+    """App ids of the games Steam is running, shortcuts included, and
+    emu-<name> for a running emulator, however it was started."""
     out = set()
     for pid in os.listdir(proc):
         if pid.isdigit():
@@ -161,6 +186,13 @@ def running_apps(proc="/proc"):
                     args = f.read().split(b"\0")
             except OSError:
                 continue
+            names = args[0].decode(errors="replace").lower()  # the path too: an AppImage runs as "AppRun"
+            try:
+                with open(f"{proc}/{pid}/comm", errors="replace") as f:
+                    names += " " + f.read().lower()
+            except OSError:
+                pass
+            out |= {f"emu-{e}" for e in EMULATORS if e in names}
             for game in SPECIAL.values():
                 program, flag = game["process"]
                 if flag in args and any(a.endswith(program) for a in args):
@@ -174,18 +206,79 @@ def steam_running():
     return subprocess.run(["pgrep", "-x", "steam"], capture_output=True).returncode == 0
 
 
-def shortcut_games(shortcuts_vdf, root):
-    """The shortcuts whose program is in <root>/Games, and the SPECIAL ones:
-    {appid: (name, folders)}. Emulators, YARG and launchers outside that folder are left out: what they
-    need is not in one place."""
+def shortcut_items(shortcuts_vdf):
     import vdf
     try:
         with open(shortcuts_vdf, "rb") as f:
-            items = vdf.binary_load(f)["shortcuts"].values()
+            return list(vdf.binary_load(f)["shortcuts"].values())
     except (OSError, KeyError, SyntaxError, ValueError):
-        return {}
+        return []
+
+
+def ps2_serial(iso):
+    """SLUS-21355: the name of a PS2 game's texture folder, from the SYSTEM.CNF
+    in the disc's root folder (ISO 9660). "" when there is none."""
+    try:
+        with open(iso, "rb") as f:
+            def read(entry):
+                f.seek(int.from_bytes(entry[2:6], "little") * 2048)
+                return f.read(min(int.from_bytes(entry[10:14], "little"), 1 << 20))
+            f.seek(16 * 2048)
+            volume = f.read(2048)
+            if volume[1:6] != b"CD001":
+                return ""
+            root, at = read(volume[156:190]), 0
+            while at < len(root):
+                length = root[at]
+                if not length:  # records do not cross sectors
+                    at = (at // 2048 + 1) * 2048
+                    continue
+                entry = root[at:at + length]
+                if entry[33:33 + entry[32]].upper().startswith(b"SYSTEM.CNF"):
+                    m = re.search(rb"BOOT2\s*=\s*cdrom0:\\?([A-Z]{4})[_-](\d{3})\.?(\d{2})", read(entry), re.I)
+                    return (b"%s-%s%s" % m.groups()).decode().upper() if m else ""
+                at += length
+    except (OSError, IndexError):
+        pass
+    return ""
+
+
+def emulator_games(shortcuts_vdf, root):
+    """The shortcuts that start an emulator with a game from the share:
+    {appid: {name, emu, console, folders, files}}. files: the folders that are
+    one file. A .cue or .m3u needs files only it names, so those are left out."""
     out = {}
-    for s in items:
+    roms = f"{root}/Emulation/roms/"
+    for s in shortcut_items(shortcuts_vdf):
+        line = f"{s.get('Exe') or s.get('exe') or ''} {s.get('LaunchOptions') or ''}"
+        program, rom = re.match(r'"([^"]+)"|(\S+)', line), re.search(rf"[\"']({re.escape(roms)}[^\"]+)\"", line)
+        appid = int(s.get("appid") or 0) & 0xFFFFFFFF
+        if not appid or not program or not rom:
+            continue
+        program = os.path.basename(program.group(1) or program.group(2))
+        emu = next((e for e, v in EMULATORS.items() if v["program"] == program), None)
+        path = rom.group(1).rstrip("'")
+        parts = path[len(roms):].split("/")
+        if not emu or len(parts) < 2 or ".." in parts or not os.path.isfile(path) \
+                or path.lower().endswith((".cue", ".m3u", ".gdi")):
+            continue
+        game = "Emulation/roms/" + "/".join(parts[:2])
+        folders = [game]
+        serial = ps2_serial(path) if emu == "pcsx2" else ""
+        if serial and os.path.isdir(f"{root}/Emulation/storage/pcsx2/textures/{serial}"):
+            folders.append(f"Emulation/storage/pcsx2/textures/{serial}")
+        out[str(appid)] = {"name": str(s.get("AppName") or s.get("appname") or parts[1]), "emu": emu,
+                           "console": CONSOLES.get(parts[0], parts[0]), "folders": folders,
+                           "files": [game] if len(parts) == 2 else []}
+    return out
+
+
+def shortcut_games(shortcuts_vdf, root):
+    """The shortcuts whose program is in <root>/Games, and the SPECIAL ones:
+    {appid: (name, folders)}. YARG and launchers outside that folder are left out: what they
+    need is not in one place. Emulated games: emulator_games."""
+    out = {}
+    for s in shortcut_items(shortcuts_vdf):
         exe = str(s.get("Exe") or s.get("exe") or "")
         m = re.match(r'"([^"]+)"|(\S+)', exe)
         path = (m.group(1) or m.group(2)) if m else ""
@@ -236,10 +329,13 @@ class Server:
         self.root = c.get("NAS_ROOT", "/wdblack_4TB")
         self.hub = f"{self.root}/SteamLibrary/.omarchy-nas/offline"
         self.sizes, self.sized, self.beat, self.last = {}, 0, 0, None
+        self.roms, self.listed = {}, None
         self.exchanged = {}
 
     def folder_size(self, folder):
         try:
+            if os.path.isfile(f"{self.root}/{folder}"):
+                return os.path.getsize(f"{self.root}/{folder}")
             return engine.scan(f"{self.root}/{folder}").total()
         except engine.Unavailable:
             return 0
@@ -248,10 +344,13 @@ class Server:
         apps = running_apps()
         games = shortcut_games(self.shortcuts(), self.root)
         now = time.time()
-        if now - self.sized > 6 * 3600 or set(games) != set(self.sizes):
+        listed = engine.file_stat(self.shortcuts())
+        if now - self.sized > 6 * 3600 or listed != self.listed:
             self.sizes = {a: sum(self.folder_size(f) for f in folders) for a, (_, folders) in games.items()}
-            self.sized = now
-        report = {"running": sorted(apps), "steam": steam_running(), "sizes": self.sizes}
+            self.roms = {a: {**g, "size": sum(self.folder_size(f) for f in g["folders"])}
+                         for a, g in emulator_games(self.shortcuts(), self.root).items()}
+            self.sized, self.listed = now, listed
+        report = {"running": sorted(apps), "steam": steam_running(), "sizes": self.sizes, "roms": self.roms}
         if report != self.last or now - self.beat > 60:
             save(f"{self.hub}/pc.json", {**report, "time": now})
             self.last, self.beat = report, now
@@ -486,7 +585,7 @@ class Client:
             if had_steam:
                 self.start_steam()
         if on:
-            ready = [g["name"] for g in self.games.values() if g.get("ready") and g["kind"] != "tool"]
+            ready = [g["name"] for g in self.games.values() if g.get("ready") and g["kind"] not in ("tool", "emu")]
             notify("Travel mode on", "Ready to play: " + (", ".join(ready) or "no downloaded games"))
         else:
             notify("Back home", "Playing from the desktop again; syncing your games")
@@ -516,7 +615,8 @@ class Client:
         if not shared:
             raise engine.Unavailable("no games found on the desktop")
         compat = load(f"{bundle}/steam.json", {}).get("compat", {})
-        sizes = load(f"{self.hub}/pc.json", {}).get("sizes", {})
+        pc = self.pc()
+        sizes = pc.get("sizes", {})
         out = {}
         for appid, m in shared.items():
             kind = "tool" if TOOL_NAME.match(m["name"]) else "steam"
@@ -527,6 +627,13 @@ class Client:
         for appid, (name, folders) in shortcut_games(f"{bundle}/shortcuts.vdf", self.root).items():
             out[f"shortcut:{appid}"] = {"kind": "shortcut", "appid": appid, "name": name,
                                         "size": int(sizes.get(appid, 0)), "folders": folders, "tool": ""}
+        for appid, g in pc.get("roms", {}).items():
+            if g["emu"] not in EMULATORS or not all(ROM_FOLDER.fullmatch(f) for f in g["folders"]):
+                continue
+            out[f"rom:{appid}"] = {**g, "kind": "rom", "appid": appid, "tool": ""}
+            emu = EMULATORS[g["emu"]]
+            out[f"emu:{g['emu']}"] = {"kind": "emu", "appid": f"emu-{g['emu']}", "name": emu["name"], "size": 0,
+                                      "folders": emu["folders"], "tool": ""}
         # Steam's runtimes run from the laptop already; travel mode needs their manifests.
         for m in shared.values():
             if os.path.isdir(f"{DATA}/steam-tools/{m['installdir']}"):
@@ -579,6 +686,7 @@ class Client:
     def sync_game(self, key, winner=None):
         g = self.games[key]
         appid, steam = g["appid"], g["kind"] in ("steam", "tool")
+        emulated = g["kind"] in ("rom", "emu")  # copied from the PC, never back
         if appid in running_apps():
             raise Later("waiting for the game to close")
         if appid in self.pc().get("running", []):
@@ -600,19 +708,31 @@ class Client:
                 winner = "remote-only"
             elif mine["build"] != build:
                 winner = "local" if mine["build"] > build else "remote"
+        elif emulated:
+            winner = "remote-only"
+            if engine.file_stat(f"{VIEW}/Emulation/roms") is None:
+                raise Later("waiting for the PC's Emulation folder")
         elif not g.get("ready"):
             winner = winner or "remote"
 
         stamp = time.strftime("%Y%m%d-%H%M%S")
         plans, bases = [], []
-        for n, folder in enumerate(g["folders"]):
+        sides = [self.side(g, folder) for folder in g["folders"]]
+        for n, (folder, only) in enumerate(sides):
             local, remote = f"{STORE}/{folder}", f"{VIEW}/{folder}"
             base = engine.load_base(self.base_path(key, n))
             if not os.path.isdir(local):
-                if g.get("ready"):
+                if g.get("ready") and not emulated:
                     raise ValueError(f"{folder} is missing on the laptop; remove the game and download it again")
                 os.makedirs(local)
-            plan = engine.make_plan(base, engine.scan(local), engine.scan(remote))
+            if only:
+                mine_files, pc_files = engine.one_file(local, only), engine.one_file(remote, only)
+            else:
+                ignore = EMU_IGNORE if emulated else engine.IGNORE
+                mine_files, pc_files = engine.scan(local, ignore), engine.scan(remote, ignore)
+            if g["kind"] == "rom" and not pc_files:
+                raise ValueError(f"{g['folders'][n]} is not on the PC any more")
+            plan = engine.make_plan(base, mine_files, pc_files)
             engine.settle(plan, local, remote, winner, self.stop_job)
             plans.append(plan)
             bases.append(base)
@@ -637,17 +757,18 @@ class Client:
                 kept[0] = rest
                 write_text(f"{STATE}/reserve", f"{rest}\n")
         left, conflicts, gone = [], 0, [0, 0]
-        for n, (folder, plan, base) in enumerate(zip(g["folders"], plans, bases)):
+        for n, (folder, plan, base) in enumerate(zip([f for f, _ in sides], plans, bases)):
             share = folder.split("/")[0]
             left += engine.apply(
                 plan, f"{STORE}/{folder}", f"{VIEW}/{folder}", base,
                 save=lambda: save(self.base_path(key, n), base),
-                backup_local=f"{DATA}/backups/{key.replace(':', '-')}/{stamp}/{folder}" if g.get("ready") else None,
+                backup_local=f"{DATA}/backups/{key.replace(':', '-')}/{stamp}/{folder}" if g.get("ready") and not emulated else None,
                 backup_remote=f"{VIEW}/{share}/.omarchy-nas-backups/{key.replace(':', '-')}/{stamp}/{folder}",
                 progress=progress, stop=self.stop_job, may_push=lambda: self.pc_free_for(appid))
             conflicts += len(plan.conflicts)
-            gone[0] += len(plan.deleted_local)
-            gone[1] += len(plan.deleted_remote)
+            if not emulated:
+                gone[0] += len(plan.deleted_local)
+                gone[1] += len(plan.deleted_remote)
         if left:
             raise Later("some files changed or the PC is busy; trying again soon")
         if steam and not conflicts:
@@ -660,15 +781,86 @@ class Client:
             elif not mine or mine["build"] != shared["build"] or not whole(mine):
                 if not (mine and mine["build"] > shared["build"] and os.path.exists(pending)):
                     write_text(mine_path, shared["text"])
+        if g["kind"] == "emu":
+            self.sync_sets(key)
         size = sum(p.remote.total() + sum(v[0] for r, v in p.local.items() if r not in p.remote) for p in plans)
         first = not g.get("ready")
         self.set(key, ready=True, state="conflict" if conflicts else "synced", conflicts=conflicts,
                  deleted=gone, note="", size=size, synced=time.time())
         self.scanned[key] = time.monotonic()
-        if first and g["kind"] != "tool":
+        if first and g["kind"] == "rom":
+            notify(f"{g['name']} is on the laptop", "It is ready for Travel mode; at home it keeps playing from the PC")
+        elif first and g["kind"] not in ("tool", "emu"):
             notify(f"{g['name']} is on the laptop", "It plays from the SSD from now on, here and away")
         elif conflicts:
             notify(f"{g['name']} changed on both PCs", "Choose which one to keep in the Games share widget")
+
+    @staticmethod
+    def side(g, folder):
+        """(folder to compare, the one file in it that counts or None)"""
+        return os.path.split(folder) if folder in g.get("files", []) else (folder, None)
+
+    def sync_sets(self, key, winner=None):
+        """An emulator's saves, straight between the store and the share: at
+        home the emulator uses the share itself, so only a trip changes the
+        laptop's. A unit both PCs changed waits for the user (winner)."""
+        g = self.games[key]
+        emu = EMULATORS[key.partition(":")[2]]
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        clash = [0, 0]
+        for folder in emu["make"]:
+            os.makedirs(f"{STORE}/{folder}", exist_ok=True)
+        for n, folder in enumerate(emu["saves"]):
+            mine, theirs = f"{STORE}/{folder}", f"{VIEW}/{folder}"
+            os.makedirs(mine, exist_ok=True)
+            if engine.file_stat(theirs) is None:
+                continue
+            for d in engine.folders(theirs, EMU_IGNORE):
+                os.makedirs(engine.safe_join(mine, d), exist_ok=True)
+            base_path = self.base_path(key, f"saves-{n}")
+            base = engine.load_base(base_path)
+            local, remote = engine.scan(mine, EMU_IGNORE), engine.scan(theirs, EMU_IGNORE)
+            if base and not local:
+                base = {}  # a lost copy, not saves the user deleted
+            plan = engine.settle(engine.make_plan(base, local, remote), mine, theirs, stop=self.stop_job)
+
+            def unit(rel):
+                m = re.match(emu["unit"], rel) if "unit" in emu else None
+                return m.group(0) if m else rel
+            here = {unit(r) for r in plan.push + plan.deleted_local + plan.conflicts}
+            there = {unit(r) for r in plan.pull + plan.deleted_remote + plan.conflicts}
+            both = here & there
+            for name in ("push", "pull", "deleted_local", "deleted_remote", "conflicts"):
+                setattr(plan, name, [r for r in getattr(plan, name) if unit(r) not in both])
+            disputed = [r for r in sorted(local.keys() | remote.keys()) if unit(r) in both]
+            if winner:
+                kept = local if winner == "local" else remote
+                if disputed and not any(r in kept for r in disputed):
+                    raise ValueError("the saves to keep are empty; nothing was changed")
+                for rel in disputed:
+                    now = [local.get(rel), remote.get(rel)]
+                    if now[0] == now[1] or base.get(rel) == now or rel in plan.adopt:
+                        continue
+                    if rel in kept:
+                        (plan.push if winner == "local" else plan.pull).append(rel)
+                    else:
+                        base[rel] = now
+                        (plan.deleted_local if winner == "local" else plan.deleted_remote).append(rel)
+            else:
+                for i, side in enumerate((remote, local)):
+                    clash[i] = max([clash[i]] + [side[r][1] // 10 ** 9 for r in disputed if r in side])
+            tail = f"{key.replace(':', '-')}/{stamp}/{folder}"
+            on_laptop, on_pc = f"{DATA}/backups/{tail}", f"{VIEW}/Emulation/.omarchy-nas-backups/{tail}"
+            left = engine.apply(plan, mine, theirs, base, save=lambda: save(base_path, base), backup_local=on_laptop,
+                                backup_remote=on_pc, stop=self.stop_job, may_push=lambda: self.pc_free_for(g["appid"]))
+            if left or plan.deleted_local and not self.pc_free_for(g["appid"]):
+                raise Later("the saves changed or the PC is busy; trying again soon")
+            engine.delete_files(plan.deleted_local, theirs, 1, base, on_pc)
+            engine.delete_files(plan.deleted_remote, mine, 0, base, on_laptop)
+            save(base_path, base)
+        if any(clash) and not g.get("save_conflict"):
+            notify(f"{g['name']} changed on both PCs", "Choose whose saves to keep in the Games share widget")
+        self.set(key, save_conflict={"pc": clash[0], "laptop": clash[1]} if any(clash) else None)
 
     def saves_ready(self, appid):
         """The PC lays a game's saves out within seconds of hearing about it."""
@@ -793,9 +985,9 @@ class Client:
 
     def download(self, key):
         item = self.catalog.get(key)
-        if not item or item["kind"] == "tool":
+        if not item or item["kind"] in ("tool", "emu"):
             raise ValueError("no such game on the PC")
-        keys = [key]
+        keys = [f"emu:{item['emu']}", key] if item["kind"] == "rom" else [key]
         if item["tool"] and not manifest(f"{STEAM}/steamapps/appmanifest_{item['tool']}.acf"):
             if f"tool:{item['tool']}" not in self.catalog:
                 raise ValueError("its Proton version is not installed on the PC")
@@ -804,6 +996,8 @@ class Client:
             for k in keys:
                 if k not in self.games:
                     self.games[k] = {**self.catalog[k], "ready": False, "state": "queued", "note": ""}
+                elif self.games[k]["state"] in ("paused", "error"):
+                    self.games[k].update(state="waiting" if self.games[k].get("ready") else "queued", note="", retry=0)
         self.store()
         self.report()  # the PC lays the saves out while the game downloads
 
@@ -815,22 +1009,28 @@ class Client:
             raise ValueError("remove it at home: changes made on the trip are not on the PC yet")
         if g["appid"] in running_apps():
             raise Later("close the game first")
-        if g.get("ready"):
-            self.sync_game(key)
-            if g["kind"] == "shortcut":
-                self.sync_saves(key)
-            if self.games[key]["state"] != "synced":
-                raise ValueError("choose which version to keep first")
+        # The last game of an emulator takes the emulator's saves along: what
+        # the trip changed in them has to be on the PC first.
+        emu = f"emu:{g.get('emu')}"
+        last = emu in self.games and not any(o.get("emu") == g["emu"] for k, o in self.games.items() if k != key)
+        for k in [key] * (g["kind"] != "rom") + [emu] * last:
+            if self.games[k].get("ready"):
+                self.sync_game(k)
+                if self.games[k]["kind"] == "shortcut":
+                    self.sync_saves(k)
+                if self.games[k]["state"] != "synced" or self.games[k]["kind"] == "emu" and self.games[k].get("save_conflict"):
+                    raise ValueError("choose which version to keep first")
         with self.lock:
             self.games[key]["state"] = "removing"
             self.bind()
         used = {f for k, o in self.games.items() if k != key for f in o["folders"]}
-        for n, folder in enumerate(g["folders"]):
-            if folder not in used:
+        saves = EMULATORS[key[4:]] if g["kind"] == "emu" else {"saves": [], "make": []}
+        for folder in [*g["folders"], *saves["saves"], *saves["make"]]:
+            if folder not in used and folder != "Emulation/storage/pcsx2/textures":
                 self.delete_copy(folder)
-            if os.path.exists(self.base_path(key, n)):
-                os.unlink(self.base_path(key, n))
-        if g["kind"] != "shortcut":
+        for path in glob.glob(f"{glob.escape(STATE)}/base/{key.replace(':', '-')}-*.json"):
+            os.unlink(path)
+        if g["kind"] in ("steam", "tool"):
             path = f"{STORE}/{APPS}/appmanifest_{g['appid']}.acf"
             if os.path.exists(path):
                 os.unlink(path)
@@ -840,16 +1040,27 @@ class Client:
         tool = f"tool:{g.get('tool')}"
         if tool in self.games and not any(o.get("tool") == g["tool"] for o in self.games.values()):
             self.remove(tool)
+        if last:
+            self.remove(emu)
+        if g["kind"] == "emu" and not any(o["kind"] == "emu" for o in self.games.values()):
+            for path, _, _ in os.walk(f"{STORE}/Emulation", topdown=False):
+                try:
+                    os.rmdir(path)  # only empty ones go
+                except OSError:
+                    pass
 
     def delete_copy(self, folder):
-        """Delete one downloaded folder, and only ever that."""
-        if not re.fullmatch(rf"(Games|Launchers|{APPS}/common)/[^/]+", folder) or folder.endswith(("/.", "/..")):
+        """Delete one downloaded folder or game file, and only ever that."""
+        if folder not in EMU_FOLDERS and not ROM_FOLDER.fullmatch(folder) and \
+                (not re.fullmatch(rf"(Games|Launchers|{APPS}/common)/[^/]+", folder) or folder.endswith(("/.", "/.."))):
             raise ValueError(f"refusing to delete {folder}")
         path = f"{STORE}/{folder}"
         if os.path.islink(path) or os.path.realpath(path) != os.path.join(os.path.realpath(STORE), folder):
             raise ValueError(f"refusing to delete {folder}: not a plain folder in the store")
         if os.path.isdir(path):
             shutil.rmtree(path)
+        elif os.path.exists(path):
+            os.unlink(path)
 
     def deletions(self, key, answer):
         g = self.games[key]
@@ -933,11 +1144,11 @@ class Client:
     def bind(self):
         """At home a downloaded game covers the desktop's folder, but only
         while both are the same version: otherwise Steam would update or start
-        the wrong one."""
+        the wrong one. Emulated games keep playing from the desktop."""
         want = []
         if self.mode["mode"] == "home":
             for g in self.games.values():
-                if not g.get("ready") or g["state"] in ("removing", "conflict") or g["kind"] == "tool":
+                if not g.get("ready") or g["state"] in ("removing", "conflict") or g["kind"] in ("tool", "rom", "emu"):
                     continue
                 if g["kind"] == "steam":
                     a = manifest(f"{VIEW}/{APPS}/appmanifest_{g['appid']}.acf")
@@ -955,7 +1166,12 @@ class Client:
 
     # -- the loop
 
-    def run_job(self, key, work):
+    copying = False  # the running job is a plain sync: more games may be scheduled meanwhile
+    deferred = frozenset()  # queued commands waiting for the running job
+
+    def run_job(self, key, work, copying=False):
+        self.copying = copying
+
         def body():
             try:
                 work()
@@ -1009,7 +1225,7 @@ class Client:
         if what == "sync":
             self.sync_soon = True
             return True
-        if self.busy():
+        if self.busy() and not (what == "download" and self.copying):
             return False
         home = self.mode["mode"] == "home" and self.reachable
         if not home:
@@ -1032,32 +1248,39 @@ class Client:
                     self.resolve_prefix(appid, arg)
                 g = self.games.get(key, {})
                 if g.get("save_conflict"):
-                    self.sync_saves(key, winner)
+                    (self.sync_sets if kind == "emu" else self.sync_saves)(key, winner)
                 if g.get("conflicts"):
                     self.sync_game(key, winner)
             self.run_job(key, work)
         return True
 
     def queue(self):
+        """A command that has to wait holds back only later ones for its game."""
+        deferred, keys = set(), set()
         for path in sorted(glob.glob(f"{STATE}/queue/*")):
             try:
                 with open(path) as f:
                     line = f.read().strip()
-                if not self.command(line):
-                    return
+                what, key = (line.split() + ["", ""])[:2]
+                if what not in ("cancel", "travel") and key in keys or not self.command(line):
+                    deferred.add(path)
+                    keys.add(key)
+                    continue
             except (Later, engine.Unavailable) as err:
                 notify("Games share", str(err))
             except (ValueError, OSError, KeyError, subprocess.SubprocessError) as err:
                 say(f"command failed: {err}")
                 notify("Games share", str(err))
             os.unlink(path)
+        self.deferred = deferred
 
-    @staticmethod
-    def urgent(path):
-        """Travel mode and Cancel interrupt a running copy."""
+    def urgent(self, path):
+        """Travel mode and Cancel interrupt a running copy; a download shows as scheduled."""
+        if path in self.deferred:
+            return False
         try:
             with open(path) as f:
-                return f.read().startswith(("travel", "cancel"))
+                return f.read().startswith(("travel", "cancel", "download"))
         except OSError:
             return False
 
@@ -1121,7 +1344,7 @@ class Client:
                         if self.games[k]["kind"] == "shortcut":
                             self.saves_ready(self.games[k]["appid"])
                             self.sync_saves(k)
-                    self.run_job(key, work)
+                    self.run_job(key, work, copying=True)
                 else:
                     self.soon_since = 0
 
@@ -1134,7 +1357,7 @@ class Client:
         """For the desktop's widget and its save exchange."""
         save(f"{self.hub}/laptop.json", {"time": time.time(), "games": [
             {"appid": g["appid"], "name": g["name"], "state": g["state"], "size": g["size"]}
-            for g in self.games.values() if g["kind"] != "tool"]})
+            for g in self.games.values() if g["kind"] not in ("tool", "emu")]})
 
     def pace(self, start, done, total):
         """Bytes a second lately, and the seconds left at that speed (None: unknown)."""
@@ -1155,16 +1378,16 @@ class Client:
             for key in sorted(self.catalog.keys() | self.games.keys(),
                               key=lambda k: (k not in self.games, (self.games.get(k) or self.catalog[k])["name"].lower())):
                 g = self.games.get(key) or self.catalog[key]
-                if g["kind"] == "tool":
+                if g["kind"] == "tool" or g["kind"] == "emu" and not g.get("save_conflict") and g.get("state") != "error":
                     continue
                 gone = g.get("deleted") or [0, 0]
                 games.append({
-                    "key": key, "name": g["name"], "size": g["size"], "state": g.get("state", "remote"),
+                    "key": key, "name": g["name"], "console": g.get("console", ""), "size": g["size"], "state": g.get("state", "remote"),
                     "ready": bool(g.get("ready")), "note": g.get("note", ""), "deleted": gone[0] + gone[1],
                     "conflict": bool(g.get("conflicts")),
                     "saves": g.get("save_conflict") or (held.get(g["appid"]) if g["kind"] == "steam" else None)})
             for key, m in self.laptop_only().items():
-                games.append({"key": key, "name": m["name"], "size": m["size"], "state": "laptop", "ready": True,
+                games.append({"key": key, "name": m["name"], "console": "", "size": m["size"], "state": "laptop", "ready": True,
                               "note": "", "deleted": 0, "conflict": False, "saves": None})
             free, cache = self.disk()
             job = dict(self.job) if self.job else None

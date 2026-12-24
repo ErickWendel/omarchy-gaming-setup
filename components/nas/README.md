@@ -343,9 +343,28 @@ play from there when the desktop is out of reach.
 **What can be downloaded.** Steam games, and the shortcuts whose program is in
 `/wdblack_4TB/Games` (NFSU2, NFSMW, F1 2020, Rocket League, and FIFA 23 with its
 Mod Manager and mods), and GTA VI with VODKA from `/wdblack_4TB/Launchers`
-([`components/gta6`](../gta6/gta6.sh)). Emulators and YARG are not listed. A game that
+([`components/gta6`](../gta6/gta6.sh)). Emulated games are listed one by one
+(below); YARG is not. The search field filters by name or console. A game that
 needs a Proton version the laptop lacks brings it along. Games whose own DRM
 wants the internet still do.
+
+**Emulated games.** Every Steam shortcut that starts PCSX2, RetroArch, Ryujinx
+or RPCS3 with a game from `Emulation/roms`. The download has the game and, for
+PS2, its texture pack. The emulator's first game also brings its BIOS, launch
+scripts and all of its saves (not one game's: memory cards and Ryujinx's save
+index are shared), and removing the last game takes them away again. The
+emulators themselves must be installed on the laptop. At home these games keep
+playing from the desktop; the copies are used in Travel mode only. Back home,
+changed saves go to the desktop. Saves changed on both PCs show as an entry
+such as "PlayStation 2 saves", which asks whose to keep: per file for PCSX2 and
+RetroArch, per save folder for RPCS3, all together for Ryujinx. Games, BIOS,
+scripts and textures are only copied from the desktop, never back. `.cue`, `.m3u`
+and `.gdi` games are not listed, because they need files only they name.
+
+In Travel mode the list has only the games on the laptop.
+
+**Several at once.** Games clicked while another downloads show as scheduled
+and follow one at a time, in the order they were clicked.
 
 **Which copy plays.** At home the copy is bind-mounted over the shared folder,
 so paths, shortcuts and mods stay the same, but only while it is the same
