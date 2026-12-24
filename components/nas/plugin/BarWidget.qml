@@ -151,7 +151,7 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     // 󰣳 nas, 󰌙 lan disconnected, 󰀝 airplane, 󰇚 download
-    text: (root.info.state === "travel" ? "󰀝" : root.info.state === "unreachable" ? "󰌙" : "󰣳")
+    text: (root.info.state === "travel" ? "󰣳 󰀝" : root.info.state === "unreachable" ? "󰌙" : "󰣳")
       + (root.job ? " 󰇚" : "") + (Number(root.info.rate || 0) >= 102400 ? " " + root.speed(root.info.rate) : "")
     active: root.info.state === "unreachable"
     tooltipText: root.plain(root.titleText + ": " + root.stateText)
