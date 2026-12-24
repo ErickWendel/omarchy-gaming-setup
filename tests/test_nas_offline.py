@@ -236,6 +236,18 @@ class Offline(unittest.TestCase):
         tail = ".local/share/vodka/data/7952987A"
         return self.dir / "pchome" / tail, self.dir / "laphome" / tail, on_pc
 
+    def test_a_download_waits_for_its_saves(self):
+        # The PC hears about the game when the download starts, not at its end.
+        self.c.download("shortcut:7")
+        self.assertEqual([g["appid"] for g in self.m.load(f"{self.hub}/laptop.json", {})["games"]], ["7"])
+        with self.assertRaises(self.m.Later):
+            self.c.saves_ready("7")
+        self.heartbeat(age=3600)  # its service is not running: nothing to wait for
+        self.c.saves_ready("7")
+        self.heartbeat()
+        (self.hub / "saves/7/pc").mkdir(parents=True)
+        self.c.saves_ready("7")
+
     def test_gta_brings_its_launcher_and_rotating_saves(self):
         pc, lap, on_pc = self.gta()
         key = "shortcut:4221280919"

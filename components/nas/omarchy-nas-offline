@@ -292,7 +292,10 @@ class Server:
         what it sent. A file played here since is not overwritten: the mirror
         then shows the laptop both changed, and it asks."""
         mine, box = saves_dir(STEAM, appid), f"{self.hub}/saves/{appid}"
+        if special_game(appid):
+            os.makedirs(mine, exist_ok=True)
         if not os.path.isdir(mine):
+            os.makedirs(f"{box}/pc", exist_ok=True)  # never played here: no saves to wait for
             return
         index_path = f"{box}/inbox/index.json"
         if os.path.exists(index_path):
@@ -664,6 +667,11 @@ class Client:
         elif conflicts:
             notify(f"{g['name']} changed on both PCs", "Choose which one to keep in the Games share widget")
 
+    def saves_ready(self, appid):
+        """The PC lays a game's saves out within seconds of hearing about it."""
+        if not os.path.isdir(f"{self.hub}/saves/{appid}/pc") and time.time() - self.pc().get("time", 0) < PC_FRESH:
+            raise Later("waiting for the saves from the PC")
+
     def sync_saves(self, key, winner=None):
         """A shortcut's saves, through the desktop's mirror of its own."""
         g = self.games[key]
@@ -794,6 +802,7 @@ class Client:
                 if k not in self.games:
                     self.games[k] = {**self.catalog[k], "ready": False, "state": "queued", "note": ""}
         self.store()
+        self.report()  # the PC lays the saves out while the game downloads
 
     def remove(self, key):
         g = self.games.get(key)
@@ -1107,6 +1116,7 @@ class Client:
                     def work(k=key):
                         self.sync_game(k)
                         if self.games[k]["kind"] == "shortcut":
+                            self.saves_ready(self.games[k]["appid"])
                             self.sync_saves(k)
                     self.run_job(key, work)
                 else:
