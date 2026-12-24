@@ -29,7 +29,7 @@
   "travel.label": "Modo viagem",
   "travel.off.home": "O desktop está desligado. Ative o Modo viagem para jogar os jogos baixados.",
   "game.remote": "%1, no desktop",
-  "game.queued": "%1, aguardando download",
+  "game.queued": "%1, agendado",
   "game.downloading": "%1, baixando",
   "game.synced": "%1, no notebook",
   "game.waiting": "%1, aguardando sincronização",

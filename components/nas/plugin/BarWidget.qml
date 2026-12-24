@@ -68,8 +68,19 @@ BarWidget {
     })
   }
 
+  // Downloads just clicked: shown as scheduled until the service says so itself.
+  property var clicked: ({})
+  function stateOf(game) {
+    var fresh = Date.now() - (clicked[game.key] || 0) < 8000
+    return fresh && (game.state === "remote" || game.state === "paused") ? "queued" : game.state
+  }
+
   function act(args) {
     confirming = ""
+    var next = Object.assign({}, clicked)
+    if (args[0] === "download") next[args[1]] = Date.now()
+    else delete next[args[1]]
+    clicked = next
     Quickshell.execDetached(["omarchy-nas-offline"].concat(args))
   }
   function size(bytes) {
@@ -165,6 +176,7 @@ BarWidget {
     id: row
     required property var modelData
     readonly property string key: modelData.key
+    readonly property string shownState: root.stateOf(modelData)
     readonly property bool working: root.job !== null && root.job.key === key
     width: parent ? parent.width : 0
     spacing: Style.space(4)
@@ -185,7 +197,7 @@ BarWidget {
           opacity: 0.7
           font.pixelSize: Style.font.bodySmall
           text: (row.modelData.console ? row.modelData.console + ", " : "")
-            + strings.t("game." + row.modelData.state).arg(root.size(row.modelData.size))
+            + strings.t("game." + row.shownState).arg(root.size(row.modelData.size))
         }
       }
       Row {
@@ -194,27 +206,27 @@ BarWidget {
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(6)
         Button {
-          visible: root.atHome && (row.modelData.state === "remote" || row.modelData.state === "paused")
+          visible: root.atHome && (row.shownState === "remote" || row.shownState === "paused")
           bordered: true
-          text: strings.t(row.modelData.state === "paused" ? "action.resume" : "action.download")
+          text: strings.t(row.shownState === "paused" ? "action.resume" : "action.download")
           onClicked: root.act(["download", row.key])
         }
         Button {
-          visible: !row.modelData.ready && (row.working || row.modelData.state === "queued")
+          visible: !row.modelData.ready && (row.working || row.shownState === "queued")
           bordered: true
           text: strings.t("action.cancel")
           onClicked: root.act(["cancel", row.key])
         }
         Button {
           visible: root.atHome && !row.working
-            && ["synced", "paused", "error"].indexOf(row.modelData.state) >= 0
+            && ["synced", "paused", "error"].indexOf(row.shownState) >= 0
           bordered: true
           active: root.confirming === row.key
           text: strings.t(root.confirming === row.key ? "action.confirm" : "action.remove")
           onClicked: { if (root.confirming === row.key) root.act(["remove", row.key]); else root.confirming = row.key }
         }
         Button {
-          visible: root.atHome && row.modelData.state === "laptop" && !row.working
+          visible: root.atHome && row.shownState === "laptop" && !row.working
           bordered: true
           text: strings.t("action.copy")
           onClicked: root.act(["copy-to-pc", row.key])

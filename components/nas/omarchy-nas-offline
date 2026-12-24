@@ -996,6 +996,8 @@ class Client:
             for k in keys:
                 if k not in self.games:
                     self.games[k] = {**self.catalog[k], "ready": False, "state": "queued", "note": ""}
+                elif self.games[k]["state"] in ("paused", "error"):
+                    self.games[k].update(state="waiting" if self.games[k].get("ready") else "queued", note="", retry=0)
         self.store()
         self.report()  # the PC lays the saves out while the game downloads
 
@@ -1164,7 +1166,12 @@ class Client:
 
     # -- the loop
 
-    def run_job(self, key, work):
+    copying = False  # the running job is a plain sync: more games may be scheduled meanwhile
+    deferred = frozenset()  # queued commands waiting for the running job
+
+    def run_job(self, key, work, copying=False):
+        self.copying = copying
+
         def body():
             try:
                 work()
@@ -1218,7 +1225,7 @@ class Client:
         if what == "sync":
             self.sync_soon = True
             return True
-        if self.busy():
+        if self.busy() and not (what == "download" and self.copying):
             return False
         home = self.mode["mode"] == "home" and self.reachable
         if not home:
@@ -1248,25 +1255,32 @@ class Client:
         return True
 
     def queue(self):
+        """A command that has to wait holds back only later ones for its game."""
+        deferred, keys = set(), set()
         for path in sorted(glob.glob(f"{STATE}/queue/*")):
             try:
                 with open(path) as f:
                     line = f.read().strip()
-                if not self.command(line):
-                    return
+                what, key = (line.split() + ["", ""])[:2]
+                if what not in ("cancel", "travel") and key in keys or not self.command(line):
+                    deferred.add(path)
+                    keys.add(key)
+                    continue
             except (Later, engine.Unavailable) as err:
                 notify("Games share", str(err))
             except (ValueError, OSError, KeyError, subprocess.SubprocessError) as err:
                 say(f"command failed: {err}")
                 notify("Games share", str(err))
             os.unlink(path)
+        self.deferred = deferred
 
-    @staticmethod
-    def urgent(path):
-        """Travel mode and Cancel interrupt a running copy."""
+    def urgent(self, path):
+        """Travel mode and Cancel interrupt a running copy; a download shows as scheduled."""
+        if path in self.deferred:
+            return False
         try:
             with open(path) as f:
-                return f.read().startswith(("travel", "cancel"))
+                return f.read().startswith(("travel", "cancel", "download"))
         except OSError:
             return False
 
@@ -1330,7 +1344,7 @@ class Client:
                         if self.games[k]["kind"] == "shortcut":
                             self.saves_ready(self.games[k]["appid"])
                             self.sync_saves(k)
-                    self.run_job(key, work)
+                    self.run_job(key, work, copying=True)
                 else:
                     self.soon_since = 0
 

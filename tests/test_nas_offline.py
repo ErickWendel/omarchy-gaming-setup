@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -123,6 +124,33 @@ class Offline(unittest.TestCase):
         self.c.download(key)
         for k in list(self.c.games):
             self.c.sync_game(k)
+
+    def click(self, *lines):
+        for n, line in enumerate(lines):
+            self.put(Path(self.m.STATE) / f"queue/{self.clock}{n}", line)
+        self.c.queue()
+
+    def test_a_download_clicked_during_another_is_scheduled(self):
+        done = threading.Event()
+        self.c.reachable = True
+        self.c.run_job("shortcut:7", done.wait, copying=True)
+        self.click("remove steam:10", "download steam:10", "download shortcut:7")
+        self.assertEqual({k: g["state"] for k, g in self.c.games.items()}, {"shortcut:7": "queued"})
+        self.assertEqual(len(self.c.deferred), 2)  # the removal, and the download after it
+        self.assertFalse(any(self.c.urgent(p) for p in self.c.deferred))
+        done.set()
+        self.c.worker.join()
+        self.c.run_job("steam:10", threading.Event().wait)  # a removal, say
+        self.click("download steam:10")
+        self.assertNotIn("steam:10", self.c.games)
+
+    def test_a_paused_download_resumes(self):
+        self.c.reachable = True
+        self.click("download steam:10", "cancel steam:10")
+        self.assertEqual(self.c.games["steam:10"]["state"], "paused")
+        self.assertIsNone(self.c.next_sync())
+        self.click("download steam:10")
+        self.assertEqual((self.c.games["steam:10"]["state"], self.c.next_sync()), ("queued", "steam:10"))
 
     def test_emulated_games_are_listed_one_by_one(self):
         self.emulated()

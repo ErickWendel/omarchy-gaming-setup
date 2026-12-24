@@ -361,6 +361,9 @@ RetroArch, per save folder for RPCS3, all together for Ryujinx. Games, BIOS,
 scripts and textures are only copied from the desktop, never back. `.cue`, `.m3u`
 and `.gdi` games are not listed, because they need files only they name.
 
+**Several at once.** Games clicked while another downloads show as scheduled
+and follow one at a time, in the order they were clicked.
+
 **Which copy plays.** At home the copy is bind-mounted over the shared folder,
 so paths, shortcuts and mods stay the same, but only while it is the same
 version as the desktop's. During an update the laptop plays from the share.

@@ -33,7 +33,7 @@
   "travel.label": "Travel mode",
   "travel.off.home": "The desktop is off. Turn on Travel mode to play your downloaded games.",
   "game.remote": "%1, on the desktop",
-  "game.queued": "%1, waiting to download",
+  "game.queued": "%1, scheduled",
   "game.downloading": "%1, downloading",
   "game.synced": "%1, on the laptop",
   "game.waiting": "%1, waiting to sync",
