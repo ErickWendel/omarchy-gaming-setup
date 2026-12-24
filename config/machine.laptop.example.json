@@ -15,14 +15,19 @@
     "vendor": "NVIDIA"
   },
   "nas": {
-    "server": "erickwendel-pcgamer.local",
+    "server": "omarchy-games",
     "client": "erickwendel-msi-vectora16.local",
+    "link": {
+      "server": "10.77.0.1",
+      "client": "10.77.0.2"
+    },
     "lan": "192.168.0.0/24",
     "root": "/wdblack_4TB",
     "shares": [
       "SteamLibrary",
       "Games",
-      "Emulation"
+      "Emulation",
+      "Launchers"
     ],
     "cache_gb": 400,
     "local_prefixes": true,

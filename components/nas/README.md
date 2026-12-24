@@ -272,6 +272,46 @@ omarchy-nas-bench replay /wdblack_4TB/SteamLibrary/steamapps/common/ForzaHorizon
 omarchy-nas-bench watch 240                                   # while a game loads
 ```
 
+## A fixed address for the share
+
+FS-Cache files everything under the server's **IP address**; it never sees the
+hostname. When DHCP moved the desktop from .89 to .103, the 54 GB cached until
+then was orphaned and every game loaded cold again. mDNS also answered with the
+desktop's Wi-Fi address while both machines were on a cable.
+
+So the share has its own pair of addresses, `nas.link` in `config/machine.json`
+(10.77.0.1 desktop, 10.77.0.2 laptop), on top of whatever the router gives.
+`omarchy-nas-link`, a NetworkManager dispatcher script on both, keeps the
+address on the connected cable, else on Wi-Fi. The laptop mounts from
+`omarchy-games` (`nas.server`), a name `install` writes to `/etc/hosts`. No
+router setting is involved, so a new router or network changes nothing, as long
+as both machines are on the same LAN.
+
+Tested 2026-12-24: disconnecting the desktop's cable in the middle of a read
+paused it for 0.3 s; it carried on over Wi-Fi and went back to the cable.
+
+### Cable against Wi-Fi
+
+Measured on 2026-12-24 without FS-Cache, both machines on the same link, two
+runs each. The desktop's cable goes through a mesh or powerline unit, and its
+hop to the router takes 3.7 ms (the laptop's takes 1.1 ms).
+
+| | Wi-Fi | Cable |
+|---|---|---|
+| 1 MB reads in order, 8 at once | 59-65 MB/s | 111 MB/s |
+| 64 KB random reads, 8 at once | 39 MB/s | 78 MB/s |
+| 64 KB random reads, one at a time | 12 MB/s | 16-17 MB/s |
+| Opening 1,000 files, nothing cached | 14.6 s | 8.1 s |
+
+Seconds from the game's process starting to its title screen (screenshots every
+2 s). Steam's own steps before that took 12-39 s and do not depend on the link:
+
+| | Wi-Fi | Cable | Played before (FS-Cache) |
+|---|---|---|---|
+| Cyberpunk 2077 | 72, 72 | 49, 49 | 37 |
+| Forza Horizon 5 | 65, 63 | 53, 52 | 48 |
+| Mortal Kombat 1 | 108, 112 | 80, 94 | 64 |
+
 ## Emulator saves
 
 Both machines play the same saves, straight from `/wdblack_4TB/Emulation`.
@@ -294,6 +334,86 @@ Both machines play the same saves, straight from `/wdblack_4TB/Emulation`.
 Close a game on one machine before starting it on the other; nothing merges
 two sessions.
 
+## Games on a trip
+
+The laptop's **Games share** widget lists the desktop's games with their
+sizes. **Download** copies one to the laptop's SSD; **Travel mode** makes Steam
+play from there when the desktop is out of reach.
+
+**What can be downloaded.** Steam games, and the shortcuts whose program is in
+`/wdblack_4TB/Games` (NFSU2, NFSMW, F1 2020, Rocket League, and FIFA 23 with its
+Mod Manager and mods), and GTA VI with VODKA from `/wdblack_4TB/Launchers`
+([`components/gta6`](../gta6/gta6.sh)). Emulators and YARG are not listed. A game that
+needs a Proton version the laptop lacks brings it along. Games whose own DRM
+wants the internet still do.
+
+**Which copy plays.** At home the copy is bind-mounted over the shared folder,
+so paths, shortcuts and mods stay the same, but only while it is the same
+version as the desktop's. During an update the laptop plays from the share.
+
+**Travel mode.** The laptop knows home by its router's MAC address, learned
+whenever the desktop answers.
+
+| Desktop out of reach | What happens |
+| --- | --- |
+| On another network | travel mode after 30 s |
+| No network at all | travel mode after 3 min (a router restarting is not a trip) |
+| Home network, desktop off | a notification; the switch in the widget turns it on |
+| A game is running | nothing until it closes |
+
+Switching restarts Steam if it is open. Away from home, Steam can hang on the
+missing share, so it is killed if it has not closed in 30 s. Back home it switches
+off by itself. Turned on by hand, it stays on until you have been away and back,
+or turn it off.
+
+**The sync back home** (`omarchy_nas_sync.py`) compares each file on both
+sides with a record of the last sync:
+
+| Since the last sync | What happens |
+| --- | --- |
+| Changed or added on one side | copied to the other |
+| Different Steam versions | the newer one wins; the desktop's Steam sees it once it is closed and opened |
+| Same file changed on both (mods) | the widget asks which PC's to keep |
+| Saves changed on both | the widget asks, with both dates; neither side is touched until then |
+| Deleted on one side | the widget asks; never repeated by itself |
+
+It waits while the game runs on either PC, and stops while any game runs on the
+laptop. Nothing is written to the desktop unless its own service answered in the
+last 3 minutes. What a sync replaces is kept: on the laptop in
+`~/.local/share/omarchy-nas/backups`, on the desktop in `.omarchy-nas-backups`
+of the share (saves of shortcuts: `~/.local/state/omarchy-nas/offline/backups`).
+Nothing deletes these backups; clear them by hand.
+
+Steam games' saves are in their prefixes, which `omarchy-nas-prefixes` syncs.
+Shortcuts keep theirs on each PC's own disk (GTA VI in `~/.local/share/vodka/data`), so for downloaded ones the desktop
+mirrors the prefix's user folder into the share and takes the laptop's changes
+from there. Saves move as a whole set, removed files included: games rotate
+numbered saves, and half of each session would be neither. The first sync asks
+which saves to keep if both PCs have some.
+
+Before a trip, start GTA VI once at home: umu downloads its runtime and VODKA
+prepares shaders for the laptop's GPU on the first run.
+
+**A game installed while away** shows as "only on the laptop", with **Copy to PC**.
+
+**Disk space.** The cache image is sparse: it takes what the cache holds, not
+`nas.cache_gb`. Every 5 minutes `omarchy-nas-cache-space` returns freed blocks to
+the SSD and keeps 50 GB free, plus what a running download needs. To shrink the
+cache it grows a ballast file inside it, and `cachefilesd` drops the files read
+longest ago to fit. The rest of the cache stays.
+
+```bash
+omarchy-nas-offline status                 # what the widget shows
+omarchy-nas-offline download steam:367520
+omarchy-nas-offline travel on
+journalctl --user -u omarchy-nas-offline   # what it did, on either PC
+```
+
+A polkit rule lets this user start and stop the three units behind it
+(`omarchy-nas-travel`, `omarchy-nas-offline-binds`, `omarchy-nas-cache-space`)
+without a password. Install on both PCs: without the desktop's half, nothing is
+sent back.
+
 ## Decisions (2026-12-20)
 
 - One machine plays at a time; both may install and update games. Nothing
@@ -301,7 +421,8 @@ two sessions.
 - Proton prefixes (`compatdata`) are shared, so saves and settings follow you.
   DXVK/VKD3D shader caches are keyed per GPU, so the 5070 and 5080 keep their own.
 - Laptop only, home LAN only. There is no DHCP reservation, so ufw allows the
-  whole `/24` and the NFS exports allow only the laptop's mDNS address.
+  whole `/24` and the NFS exports allow only the laptop's fixed address and its
+  mDNS one.
 - Netdata is local only: not claimed, no Cloud link, no anonymous statistics
   (`check` reads `/api/v1/aclk`). Netdata 2.x still reports Cloud as
   "available" even with `cloud.d/cloud.conf` disabled.
@@ -365,5 +486,6 @@ components/nas/steam-sync erickwendel@erickwendel-msi-vectora16.local
 Run `./setup.sh` on the laptop too, so the wrappers those shortcuts call
 (`~/.local/bin/*`) exist there.
 
-The laptop keeps no game installs of its own: its old copies of Cyberpunk 2077
+The laptop keeps no game installs of its own, except those downloaded for a
+trip (above): its old copies of Cyberpunk 2077
 and Mortal Kombat 1 were deleted on 2026-12-22, and the space went to the cache.

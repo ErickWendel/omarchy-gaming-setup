@@ -28,6 +28,10 @@ netdata_dir=$rootfs/etc/netdata
 netdata_cloud=$rootfs/var/lib/netdata/cloud.d/cloud.conf
 nfs_conf=$rootfs/etc/nfs.conf.d/omarchy-nas.conf
 exports_file=$rootfs/etc/exports.d/omarchy-nas.exports
+link_exports=$rootfs/etc/exports.d/omarchy-nas-link.exports
+link_conf=$rootfs/etc/omarchy-nas-link.conf
+link_script=$rootfs/etc/NetworkManager/dispatcher.d/90-omarchy-nas-link
+hosts_file=$rootfs/etc/hosts
 status_file=$rootfs/run/omarchy-nas/status.json
 plugin_id=erickwendel.games-share
 plugin_dir=${OMARCHY_NAS_PLUGIN_DIR:-$HOME/.config/omarchy/plugins/$plugin_id}
@@ -36,6 +40,9 @@ cache_image=$rootfs/var/cache/omarchy-nas-fscache.img
 cache_dir=/var/cache/fscache
 cachefilesd_conf=$rootfs/etc/cachefilesd.conf
 lease_dir=/run/omarchy-nas/lease
+# There while in travel mode (omarchy-nas-offline-root): the units that need
+# the desktop's share stay off.
+travel_flag=/run/omarchy-nas/travel
 lease_unit='run-omarchy\x2dnas-lease.mount'
 wifi_conf=$rootfs/etc/modprobe.d/omarchy-nas-wifi.conf
 sysctl_conf=$rootfs/etc/sysctl.d/90-omarchy-nas.conf
@@ -47,6 +54,9 @@ role=$(machine_role)
 nas_server=$(machine_get nas.server)
 nas_client=$(machine_get nas.client)
 nas_lan=$(machine_get nas.lan 192.168.0.0/24)
+# Fixed addresses for the share, on top of whatever DHCP gives (see omarchy-nas-link).
+link_server=$(machine_get nas.link.server)
+link_client=$(machine_get nas.link.client)
 nas_root=$(machine_get nas.root /wdblack_4TB)
 mapfile -t nas_shares < <(machine_get nas.shares)
 cache_gb=$(machine_get nas.cache_gb 200)
@@ -167,6 +177,10 @@ install_bar_plugin() {
   if ! diff -rq "$component_dir/plugin" "$plugin_dir" >/dev/null 2>&1; then
     mkdir -p -- "$plugin_dir" && cp -r -- "$component_dir/plugin/." "$plugin_dir/" || die "cannot install $plugin_dir"
     say "Installed the Games share bar plugin ($plugin_dir)"
+    # A running shell keeps the old widget; only the live install may reload it.
+    if [ -z "${OMARCHY_NAS_PLUGIN_DIR:-}" ] && command -v omarchy-restart-shell >/dev/null 2>&1; then
+      omarchy-restart-shell >/dev/null 2>&1 || say "Reload the bar to see the new widget: omarchy restart shell"
+    fi
   fi
   if command -v "$bar_cmd" >/dev/null 2>&1 && ! grep -q "$plugin_id" "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
     sleep 2 # the shell picks the new plugin folder up first
@@ -219,6 +233,53 @@ stream_key() {
   [[ -r $conf_file ]] && sed -n 's/^NAS_STREAM_KEY=//p' "$conf_file"
 }
 
+# The share's own pair of addresses: each machine holds one on its active link.
+# The laptop reaches the desktop through a name in /etc/hosts (nas.server), as
+# .local names go to mDNS, which answers with the DHCP address.
+install_link() {
+  [[ -n $link_server && -n $link_client ]] || return 0
+  local own=$link_server
+  [[ $role == client ]] && own=$link_client
+  [[ ${link_server%.*} == "${link_client%.*}" ]] || die "nas.link addresses must share their first three numbers"
+  put "$link_conf" 644 <<LINK
+# Managed by omarchy-gaming-setup components/nas from config/machine.json
+LINK_ADDR=$own
+LINK_BITS=24
+LINK_NET=${link_server%.*}.0/24
+LINK
+  put "$link_script" 755 <"$component_dir/omarchy-nas-link"
+  if [[ $role == server ]]; then
+    # Its own file: omarchy-nas-allow rewrites the other one with DHCP addresses.
+    local share path
+    for share in "${nas_shares[@]}"; do
+      path=$nas_root/$share
+      say "$path $link_client(rw,sync,no_subtree_check,fsid=$(printf '%s' "$path" | cksum | awk '{ print $1 % 2147483647 + 1 }'))"
+    done | put "$link_exports" 644
+    ((skip_live)) || as_root exportfs -ra || die "exportfs -ra failed"
+    local nas_lan=$link_client
+    ufw_allow 2049 omarchy-nas-link-nfs
+    ufw_allow 20048 omarchy-nas-link-mountd
+    ufw_allow 19999 omarchy-nas-link-netdata
+  elif [[ $nas_server != *.* ]]; then
+    { [[ -r $hosts_file ]] && grep -v ' # omarchy-nas link$' "$hosts_file"
+      say "$link_server $nas_server # omarchy-nas link"
+    } | put "$hosts_file" 644
+  fi
+  ((skip_live)) || as_root "$link_script" - up || die "could not set the share address $own"
+}
+
+check_link() {
+  [[ -n $link_server && -n $link_client ]] || return 0
+  local own=$link_server
+  [[ $role == client ]] && own=$link_client
+  same "$component_dir/omarchy-nas-link" "$link_script" && grep -qx "LINK_ADDR=$own" "$link_conf" 2>/dev/null \
+    || { fail "fixed share address not installed (run install)"; return; }
+  ((skip_live)) && { ok "fixed share address $own"; return; }
+  local dev
+  dev=$(ip -o -4 addr show | awk -v a="$own/24" '$4 == a {print $2}')
+  [[ -n $dev ]] && ok "fixed share address $own on $dev" || fail "fixed share address $own is on no link"
+}
+
 # ---------------------------------------------------------------- server ----
 
 install_server() {
@@ -255,12 +316,13 @@ install_server() {
   ufw_allow 19999 omarchy-nas-netdata
 
   enable_now nfs-server.service
+  install_link
   # Fills in the exports when the laptop is on the network, and on every
   # address change after that.
   as_root "$systemctl_cmd" start omarchy-nas-allow.service || say "omarchy-nas-allow failed; see journalctl -u omarchy-nas-allow"
   enable_now omarchy-nas-allow.timer omarchy-nas-sleep-guard.service
 
-  pattern=$(lan_pattern)
+  pattern="$(lan_pattern)${link_client:+ $link_client}"
   set_ini "$netdata_dir/netdata.conf" \
     web "bind to" "*" \
     web "allow connections from" "localhost $pattern" \
@@ -275,6 +337,7 @@ install_server() {
   as_root "$systemctl_cmd" restart netdata.service || true
   install_bar_plugin
   install_steam_sync export
+  install_offline_service
   say "Server ready. The laptop's config/machine.json needs nas.netdata_stream_key = $key"
 }
 
@@ -302,9 +365,11 @@ check_server() {
   else
     say "INFO nas: no exports yet; they appear once $nas_client is on the network"
   fi
+  check_link
   netdata_cloud_check
   check_bar_plugin
   check_steam_sync export
+  check_offline
   if [[ -r $status_file ]]; then
     ok "sleep guard: $(python3 -c 'import json, sys
 s = json.load(open(sys.argv[1]))
@@ -337,6 +402,7 @@ install_local_tools() {
     put "$unit_dir/$unit" 644 <<UNIT
 [Unit]
 Description=Laptop-local Steam runtime over the shared $tool
+ConditionPathExists=!$travel_flag
 BindsTo=$share_unit
 After=$share_unit
 
@@ -395,6 +461,7 @@ install_local_prefixes() {
   put "$unit_dir/$view_unit" 644 <<UNIT
 [Unit]
 Description=The desktop's Proton prefixes, as the prefix sync sees them
+ConditionPathExists=!$travel_flag
 BindsTo=$share_unit
 After=$share_unit
 
@@ -408,6 +475,7 @@ UNIT
   put "$unit_dir/omarchy-nas-prefixes.service" 644 <<UNIT
 [Unit]
 Description=Run the shared games' Proton prefixes from the laptop
+ConditionPathExists=!$travel_flag
 BindsTo=$share_unit
 After=$share_unit $view_unit
 Wants=$view_unit
@@ -426,6 +494,7 @@ UNIT
   put "$unit_dir/omarchy-nas-prefixes-sync.service" 644 <<UNIT
 [Unit]
 Description=Upload changed Proton prefixes to the desktop
+ConditionPathExists=!$travel_flag
 Requisite=omarchy-nas-prefixes.service
 After=omarchy-nas-prefixes.service
 
@@ -433,6 +502,8 @@ After=omarchy-nas-prefixes.service
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
+# Stopped halfway when the share goes; "prefixes stop" uploads the rest.
+SuccessExitStatus=SIGTERM
 ExecStart=/usr/local/bin/omarchy-nas-prefixes sync
 UNIT
   put "$unit_dir/omarchy-nas-prefixes-sync.timer" 644 <<UNIT
@@ -526,6 +597,142 @@ check_steam_sync() {
     && ok "Steam setup ${1}ed every 5 min ($name.timer)" || fail "$name.timer or omarchy-nas-steam missing or outdated (run install)"
 }
 
+# Games downloaded for a trip (omarchy-nas-offline): a user service on both PCs;
+# the laptop also gets a root helper for mounts and cache space, run through
+# three units that a polkit rule lets this user start and stop.
+lib_dir=$rootfs/usr/local/lib/omarchy-nas
+polkit_rule=$rootfs/etc/polkit-1/rules.d/50-omarchy-nas-offline.rules
+offline_units=(omarchy-nas-travel.service omarchy-nas-offline-binds.service omarchy-nas-cache-space.service omarchy-nas-cache-space.timer)
+install_offline_service() {
+  put "$lib_dir/omarchy_nas_sync.py" 644 <"$component_dir/omarchy_nas_sync.py"
+  put "$bin_dir/omarchy-nas-offline" 755 <"$component_dir/omarchy-nas-offline"
+  install_packages python-vdf rsync
+  mkdir -p -- "$user_unit_dir" || die "cannot create $user_unit_dir"
+  write_user_unit omarchy-nas-offline.service <<UNIT
+[Unit]
+Description=Games downloaded to the laptop, and their sync with the desktop
+
+[Service]
+ExecStart=/usr/local/bin/omarchy-nas-offline watch
+Restart=always
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target
+UNIT
+  "$systemctl_cmd" --user daemon-reload || true
+  "$systemctl_cmd" --user enable omarchy-nas-offline.service >/dev/null 2>&1
+  "$systemctl_cmd" --user restart omarchy-nas-offline.service \
+    || say "omarchy-nas-offline did not start; see journalctl --user -u omarchy-nas-offline"
+}
+
+install_offline_root() {
+  local share path unit share_unit
+  share_unit=$(mount_unit_name "$nas_root/SteamLibrary" .mount)
+  put "$bin_dir/omarchy-nas-offline-root" 755 <"$component_dir/omarchy-nas-offline-root"
+  # The sync's own view of the shares: under the laptop's copies bound over
+  # them, attributes 3 s old at most, no FS-Cache (a download would fill it
+  # with what is on the SSD anyway), and soft, so leaving home ends a copy
+  # with an error instead of hanging it. Copies are renamed into place whole.
+  for share in SteamLibrary Games Launchers; do
+    [[ " ${nas_shares[*]} " == *" $share "* ]] || continue
+    path=/run/omarchy-nas/sync/$share
+    unit=$(mount_unit_name "$path" .mount)
+    put "$unit_dir/$unit" 644 <<UNIT
+[Unit]
+Description=The desktop's $share, as the offline games sync sees it
+ConditionPathExists=!$travel_flag
+BindsTo=$share_unit
+After=$share_unit
+
+[Mount]
+What=$nas_server:$nas_root/$share
+Where=$path
+Type=nfs
+Options=nfsvers=3,proto=tcp,port=2049,mountport=20048,mountproto=tcp,nconnect=4,soft,timeo=100,retrans=3,noatime,actimeo=3,nosharecache,local_lock=all,_netdev
+TimeoutSec=20
+
+[Install]
+WantedBy=$share_unit
+UNIT
+  done
+  put "$unit_dir/omarchy-nas-travel.service" 644 <<UNIT
+[Unit]
+Description=Travel mode: the laptop's own games where the desktop's share was
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=15min
+TimeoutStopSec=2min
+ExecStart=/usr/local/bin/omarchy-nas-offline-root travel-on
+ExecStop=/usr/local/bin/omarchy-nas-offline-root travel-off
+UNIT
+  put "$unit_dir/omarchy-nas-offline-binds.service" 644 <<UNIT
+[Unit]
+Description=Play the downloaded games from the laptop at home
+ConditionPathExists=!$travel_flag
+After=$share_unit
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarchy-nas-offline-root binds
+
+[Install]
+WantedBy=$share_unit
+UNIT
+  put "$unit_dir/omarchy-nas-cache-space.service" 644 <<UNIT
+[Unit]
+Description=Keep the games cache from filling the SSD
+RequiresMountsFor=$cache_dir
+After=cachefilesd.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=20min
+ExecStart=/usr/local/bin/omarchy-nas-offline-root space
+UNIT
+  put "$unit_dir/omarchy-nas-cache-space.timer" 644 <<UNIT
+[Unit]
+Description=Keep the games cache from filling the SSD, every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+UNIT
+  # Only root can read this folder, so put compares through sudo.
+  put "$polkit_rule" 644 <<RULE
+// Managed by omarchy-gaming-setup components/nas: the Games share widget
+// switches travel mode and makes room for downloads without a password.
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "$(id -un)" &&
+      ["omarchy-nas-travel.service", "omarchy-nas-offline-binds.service",
+       "omarchy-nas-cache-space.service"].indexOf(action.lookup("unit")) >= 0 &&
+      ["start", "stop"].indexOf(action.lookup("verb")) >= 0)
+    return polkit.Result.YES;
+});
+RULE
+}
+
+check_offline() {
+  same "$component_dir/omarchy-nas-offline" "$bin_dir/omarchy-nas-offline" \
+    && same "$component_dir/omarchy_nas_sync.py" "$lib_dir/omarchy_nas_sync.py" \
+    && "$systemctl_cmd" --user is-active --quiet omarchy-nas-offline.service \
+    && ok "offline games service running" || fail "omarchy-nas-offline missing, outdated or not running (run install)"
+  [[ $role == client ]] || return 0
+  same "$component_dir/omarchy-nas-offline-root" "$bin_dir/omarchy-nas-offline-root" \
+    && "$systemctl_cmd" is-active --quiet omarchy-nas-cache-space.timer \
+    && ok "travel mode and cache space helper installed" || fail "omarchy-nas-offline-root missing or outdated (run install)"
+}
+
 mount_unit_name() { systemd-escape --path ${2:+--suffix="${2#.}"} "$1"; }
 
 # Raising nas.cache_gb grows the cache in place, mounted or not, keeping what
@@ -535,9 +742,8 @@ grow_cache() {
   now_gb=$(($(stat -c %s -- "$cache_image") / 1073741824))
   ((now_gb < cache_gb)) || return 0
   avail_gb=$(df -BG --output=avail "$(dirname -- "$cache_image")" | tail -1 | tr -dc 0-9)
-  ((avail_gb > cache_gb - now_gb + 50)) \
-    || { say "Cache stays at ${now_gb}G: only ${avail_gb}G free to grow it to ${cache_gb}G"; return 0; }
-  as_root fallocate -l "${cache_gb}G" "$cache_image" || die "cannot grow $cache_image"
+  ((avail_gb > 50)) || { say "Cache stays at ${now_gb}G: only ${avail_gb}G free on the SSD"; return 0; }
+  as_root truncate -s "${cache_gb}G" "$cache_image" || die "cannot grow $cache_image"
   dev=$(findmnt -no SOURCE "$rootfs$cache_dir" 2>/dev/null)
   if [[ -n $dev ]]; then
     as_root losetup -c "$dev" || die "cannot resize $dev"
@@ -555,6 +761,7 @@ install_client() {
   [[ -n $key ]] || die "set nas.netdata_stream_key in config/machine.json (on the desktop: components/nas/nas.sh stream-key)"
   install_packages nfs-utils netdata
   install_aur cachefilesd
+  install_link
   {
     say "# Managed by omarchy-gaming-setup components/nas from config/machine.json"
     say "NAS_ROLE=client"
@@ -565,16 +772,18 @@ install_client() {
     say "NAS_GPU_VENDOR=$gpu_vendor"
   } | put "$conf_file" 644
 
-  # A fixed-size ext4 image holds the cache: cachefilesd only culls by free
-  # space, so a filesystem of its own is what caps it at cache_gb.
+  # An ext4 image holds the cache: cachefilesd only culls by free space, so a
+  # filesystem of its own is what caps it at cache_gb. The image is sparse and
+  # takes only what the cache holds; omarchy-nas-cache-space trims it and
+  # keeps it from filling the SSD.
   if [[ ! -e $cache_image ]]; then
     local avail_gb
     avail_gb=$(df -BG --output=avail "$(dirname -- "$cache_image")" | tail -1 | tr -dc 0-9)
-    ((avail_gb > cache_gb + 50)) || die "only ${avail_gb}G free for a ${cache_gb}G cache; lower nas.cache_gb"
+    ((skip_live || avail_gb > 60)) || die "only ${avail_gb}G free on the SSD: no room for a cache"
     as_root install -d -m755 "$(dirname -- "$cache_image")"
     as_root touch "$cache_image"
     as_root chattr +C "$cache_image" 2>/dev/null || true   # no copy-on-write on btrfs
-    as_root fallocate -l "${cache_gb}G" "$cache_image" || die "cannot allocate $cache_image"
+    as_root truncate -s "${cache_gb}G" "$cache_image" || die "cannot create $cache_image"
     as_root mkfs.ext4 -q -L omarchy-fscache "$cache_image" || die "cannot format $cache_image"
     say "Created a ${cache_gb}G cache image at ${cache_image#"$rootfs"}"
   else
@@ -588,7 +797,8 @@ Description=Local cache for the desktop's games disk (FS-Cache)
 What=${cache_image#"$rootfs"}
 Where=$cache_dir
 Type=ext4
-Options=loop,noatime,user_xattr
+# relatime, not noatime: cachefilesd drops the files read longest ago.
+Options=loop,relatime,user_xattr
 
 [Install]
 WantedBy=local-fs.target
@@ -664,6 +874,7 @@ EOF
   put "$unit_dir/$lease_unit" 644 <<EOF
 [Unit]
 Description=Hold an NFSv4 lease on the desktop while its games are mounted
+ConditionPathExists=!$travel_flag
 Wants=network-online.target
 After=network-online.target
 StopWhenUnneeded=yes
@@ -697,6 +908,7 @@ EOF
   [[ -n $rootfs ]] || as_root sysctl -q --load "$sysctl_conf" || say "could not apply $sysctl_conf"
   install_local_tools
   [[ $local_prefixes == true ]] && install_local_prefixes
+  install_offline_root
   [[ " ${nas_shares[*]} " == *" Emulation "* ]] && install_live_saves
   put "$bin_dir/omarchy-nas-prewarm" 755 <"$component_dir/omarchy-nas-prewarm"
   put "$bin_dir/omarchy-nas-bench" 755 <"$component_dir/omarchy-nas-bench"
@@ -732,6 +944,15 @@ EOF
     as_root "$systemctl_cmd" start --no-block omarchy-nas-prefixes.service || say "omarchy-nas-prefixes did not start; see journalctl -u omarchy-nas-prefixes"
   fi
 
+  for share in SteamLibrary Games Launchers; do
+    [[ " ${nas_shares[*]} " == *" $share "* ]] || continue
+    as_root "$systemctl_cmd" enable "$(mount_unit_name "/run/omarchy-nas/sync/$share" .mount)" >/dev/null 2>&1
+    as_root "$systemctl_cmd" start "$(mount_unit_name "/run/omarchy-nas/sync/$share" .mount)" || say "could not mount the sync's view of $share yet"
+  done
+  as_root "$systemctl_cmd" enable omarchy-nas-offline-binds.service >/dev/null 2>&1
+  enable_now omarchy-nas-cache-space.timer
+  install_offline_service
+
   set_ini "$netdata_dir/stream.conf" \
     stream enabled yes \
     stream destination "${nas_server}:19999" \
@@ -750,6 +971,7 @@ check_client() {
   local failures=0 share path unit
   ok() { say "OK   nas: $*"; }
   fail() { say "FAIL nas: $*"; failures=$((failures + 1)); }
+  check_link
   [[ -e $cache_image ]] && ok "cache image $(du -h --apparent-size "$cache_image" | cut -f1)" || fail "no cache image (run install)"
   for unit in "$(mount_unit_name "$cache_dir" .mount)" cachefilesd.service netdata.service; do
     "$systemctl_cmd" is-active --quiet "$unit" && ok "$unit running" || fail "$unit not running"
@@ -792,6 +1014,7 @@ check_client() {
   [[ -f $statfs_lib32 ]] && ok "32-bit free-space cache built ($statfs_lib32)" || fail "32-bit free-space cache missing (run install)"
   check_bar_plugin
   check_steam_sync pull
+  check_offline
   [[ $(readlink -- "$home_link") == "$nas_root" ]] && grep -q "^file://$home_link " "$bookmarks_file" 2>/dev/null \
     && ok "Files shows $home_link (Home and sidebar)" || fail "$home_link link or Files bookmark missing"
   grep -q "destination = ${nas_server}:19999" "$netdata_dir/stream.conf" 2>/dev/null \
@@ -826,10 +1049,12 @@ case "$role:$action" in
     ;;
   server:uninstall)
     as_root "$systemctl_cmd" disable --now omarchy-nas-allow.timer omarchy-nas-sleep-guard.service 2>/dev/null
-    as_root rm -f -- "$exports_file" "$nfs_conf" "$bin_dir/omarchy-nas-allow" "$bin_dir/omarchy-nas-sleep-guard" \
+    as_root rm -f -- "$exports_file" "$link_exports" "$link_conf" "$link_script" "$nfs_conf" "$bin_dir/omarchy-nas-allow" "$bin_dir/omarchy-nas-sleep-guard" \
       "$unit_dir/omarchy-nas-allow.service" "$unit_dir/omarchy-nas-allow.timer" "$unit_dir/omarchy-nas-sleep-guard.service"
     as_root exportfs -ra 2>/dev/null
-    "$systemctl_cmd" --user disable --now omarchy-nas-steam-export.timer 2>/dev/null
+    "$systemctl_cmd" --user disable --now omarchy-nas-steam-export.timer omarchy-nas-offline.service 2>/dev/null
+    rm -f -- "$user_unit_dir/omarchy-nas-offline.service"
+    as_root rm -f -- "$bin_dir/omarchy-nas-offline" "$lib_dir/omarchy_nas_sync.py"
     rm -f -- "$user_unit_dir/omarchy-nas-steam-export.service" "$user_unit_dir/omarchy-nas-steam-export.timer"
     say "Stopped sharing. nfs-server, Netdata and the ufw rules stay; remove them by hand if wanted"
     ;;
@@ -842,9 +1067,24 @@ case "$role:$action" in
     say "Keep file metadata over file data in memory (vm.vfs_cache_pressure=$vfs_cache_pressure)"
     [[ -d $mt7921_dir ]] && say "Let the MediaTek Wi-Fi card link at 160 MHz (mt7921_common disable_clc=1, next boot)"
     say "Netdata streams to $nas_server"
+    say "Games share widget: download games for a trip, travel mode, sync back home; the cache takes only what it holds"
     say "Pull the desktop's Steam setup when it changes (new games, shortcuts, launch options), every 5 min"
     ;;
   client:uninstall)
+    if "$systemctl_cmd" is-active --quiet omarchy-nas-travel.service && ((!skip_live)); then
+      die "travel mode is on: turn it off at home first, so the trip's changes reach the desktop"
+    fi
+    "$systemctl_cmd" --user disable --now omarchy-nas-offline.service 2>/dev/null
+    rm -f -- "$user_unit_dir/omarchy-nas-offline.service"
+    as_root "$systemctl_cmd" disable --now omarchy-nas-cache-space.timer omarchy-nas-offline-binds.service 2>/dev/null
+    for name in SteamLibrary Games Launchers; do
+      name=$(mount_unit_name "/run/omarchy-nas/sync/$name" .mount)
+      as_root "$systemctl_cmd" disable --now "$name" 2>/dev/null
+      as_root rm -f -- "$unit_dir/$name"
+    done
+    as_root rm -f -- "$bin_dir/omarchy-nas-offline" "$bin_dir/omarchy-nas-offline-root" "$lib_dir/omarchy_nas_sync.py" \
+      "$polkit_rule" "${offline_units[@]/#/$unit_dir/}"
+    say "Downloaded games stay in ~/.local/share/omarchy-nas/offline"
     as_root "$systemctl_cmd" disable --now omarchy-nas-prefixes-sync.timer omarchy-nas-prefixes.service 2>/dev/null
     "$systemctl_cmd" --user disable --now omarchy-nas-prewarm.service 2>/dev/null
     rm -f -- "$user_unit_dir/omarchy-nas-prewarm.service"
@@ -867,7 +1107,8 @@ case "$role:$action" in
       as_root rm -f -- "$unit_dir/$name.automount" "$unit_dir/$name.mount"
     done
     as_root "$systemctl_cmd" stop "$lease_unit" 2>/dev/null
-    as_root rm -f -- "$unit_dir/$lease_unit" "$wifi_conf" "$sysctl_conf"
+    as_root rm -f -- "$unit_dir/$lease_unit" "$wifi_conf" "$sysctl_conf" "$link_conf" "$link_script"
+    as_root sed -i '/ # omarchy-nas link$/d' "$hosts_file"
     as_root "$systemctl_cmd" daemon-reload
     say "Shares unmounted and removed. The cache image stays at ${cache_image#"$rootfs"}"
     ;;
