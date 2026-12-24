@@ -217,6 +217,89 @@ class Offline(unittest.TestCase):
         kept = [p.read_text() for p in (self.dir / "data/backups").rglob("save")]
         self.assertIn("laptop 2", kept)
 
+    def gta(self):
+        """GTA VI in the catalog, and a function that runs the PC's half."""
+        self.shortcuts([(4221280919 - 2 ** 32, "GTA", '"/home/u/.local/bin/vodka-gta6"')])
+        self.put(self.pc / "Games/Grand Theft Auto VI/game/g.exe", "g")
+        self.put(self.pc / "Launchers/vodka/vodka.exe", "v")
+        self.c.refresh_catalog()
+        self.get("shortcut:4221280919")
+        server = self.m.Server({"NAS_ROOT": str(self.pc)})
+
+        def on_pc():
+            mine, self.m.HOME = self.m.HOME, f"{self.dir}/pchome"
+            try:
+                server.exchange_saves("4221280919")
+            finally:
+                self.m.HOME = mine
+        self.m.HOME = f"{self.dir}/laphome"
+        tail = ".local/share/vodka/data/7952987A"
+        return self.dir / "pchome" / tail, self.dir / "laphome" / tail, on_pc
+
+    def test_gta_brings_its_launcher_and_rotating_saves(self):
+        pc, lap, on_pc = self.gta()
+        key = "shortcut:4221280919"
+        self.assertTrue((self.store / "Launchers/vodka/vodka.exe").exists())
+        self.put(pc / "saves/s/v39/0", "39")
+        self.put(pc / "settings.ini", "desktop graphics")
+        on_pc()
+        self.c.sync_saves(key)
+        self.assertEqual((lap / "saves/s/v39/0").read_text(), "39")
+        self.assertFalse((lap / "settings.ini").exists())
+        # A session on the laptop writes v40 and removes v39.
+        self.put(lap / "saves/s/v40/0", "40")
+        (lap / "saves/s/v39/0").unlink()
+        self.c.sync_saves(key)
+        on_pc()
+        self.c.sync_saves(key)
+        self.assertEqual([p.parent.name for p in (pc / "saves").rglob("0")], ["v40"])
+        self.assertEqual((pc / "settings.ini").read_text(), "desktop graphics")
+        # One session on each PC, no file in common: still a conflict.
+        self.put(lap / "saves/s/v41/0", "laptop")
+        self.put(pc / "saves/s/v42/0", "pc")
+        on_pc()
+        self.c.sync_saves(key)
+        self.assertTrue(self.c.games[key]["save_conflict"])
+        self.assertFalse((lap / "saves/s/v42").exists())
+        self.c.sync_saves(key, "local")
+        on_pc()
+        self.c.sync_saves(key)
+        self.assertEqual(sorted(p.parent.name for p in (pc / "saves").rglob("0")), ["v40", "v41"])
+        self.assertFalse(self.c.games[key]["save_conflict"])
+        self.assertIn("pc", [p.read_text() for p in (self.dir / "state/backups").rglob("0")])
+
+    def test_vanished_saves_are_not_repeated(self):
+        pc, lap, on_pc = self.gta()
+        self.put(pc / "saves/s/v1/0", "1")
+        on_pc()
+        self.c.sync_saves("shortcut:4221280919")
+        (lap / "saves/s/v1/0").unlink()
+        with self.assertRaises(ValueError):
+            self.c.sync_saves("shortcut:4221280919")
+        on_pc()
+        self.assertTrue((pc / "saves/s/v1/0").exists())
+
+    def test_gta_started_outside_steam_counts_as_running(self):
+        m = load("omarchy-nas-offline")
+        proc = self.dir / "proc/5"
+        self.put(proc / "cmdline", "Z:\\vodka\\vodka.exe\0run\0x.exe\0--execute\0")
+        self.assertEqual(m.running_apps(str(proc.parent)), {"4221280919"})
+
+    def test_travel_switch_by_hand_does_not_wait(self):
+        calls = []
+        self.m.systemctl = lambda *a, **k: calls.append((a, self.c.status()["switching"])) or type(
+            "R", (), {"returncode": 0, "stderr": ""})()
+        self.assertTrue(self.c.command("travel on"))
+        self.assertEqual(calls, [(("start", "omarchy-nas-travel.service"), True)])
+        self.assertEqual((self.c.mode["mode"], self.c.mode["forced"]), ("travel", True))
+        self.assertFalse(self.c.status()["switching"])
+        self.assertTrue(self.c.command("travel off"))
+        self.assertEqual(self.c.mode["mode"], "home")
+        self.running = {"10"}
+        with self.assertRaises(self.m.Later):
+            self.c.command("travel on")
+        self.assertFalse(self.c.status()["switching"])
+
     def test_prefix_choice_replaces_whole_and_backs_up(self):
         lap = self.dir / "data/compatdata/10/pfx"
         pc = self.pc / APPS / "compatdata/10/pfx"

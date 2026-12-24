@@ -302,8 +302,8 @@ play from there when the desktop is out of reach.
 
 **What can be downloaded.** Steam games, and the shortcuts whose program is in
 `/wdblack_4TB/Games` (NFSU2, NFSMW, F1 2020, Rocket League, and FIFA 23 with its
-Mod Manager and mods). Emulators and YARG are not listed, nor is GTA VI: its
-launcher lives in `/wdblack_4TB/Launchers`, which is not shared. A game that
+Mod Manager and mods), and GTA VI with VODKA from `/wdblack_4TB/Launchers`
+([`components/gta6`](../gta6/gta6.sh)). Emulators and YARG are not listed. A game that
 needs a Proton version the laptop lacks brings it along. Games whose own DRM
 wants the internet still do.
 
@@ -345,9 +345,14 @@ of the share (saves of shortcuts: `~/.local/state/omarchy-nas/offline/backups`).
 Nothing deletes these backups; clear them by hand.
 
 Steam games' saves are in their prefixes, which `omarchy-nas-prefixes` syncs.
-Shortcuts keep theirs on each PC's own disk, so for downloaded ones the desktop
+Shortcuts keep theirs on each PC's own disk (GTA VI in `~/.local/share/vodka/data`), so for downloaded ones the desktop
 mirrors the prefix's user folder into the share and takes the laptop's changes
-from there. The first sync asks which saves to keep if both PCs have some.
+from there. Saves move as a whole set, removed files included: games rotate
+numbered saves, and half of each session would be neither. The first sync asks
+which saves to keep if both PCs have some.
+
+Before a trip, start GTA VI once at home: umu downloads its runtime and VODKA
+prepares shaders for the laptop's GPU on the first run.
 
 **A game installed while away** shows as "only on the laptop", with **Copy to PC**.
 

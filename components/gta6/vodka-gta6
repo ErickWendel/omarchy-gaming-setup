@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Starts GTA VI through VODKA (used by the Steam shortcut).
+# Console, resolution and ray tracing come from the VODKA launcher's saved
+# config on this machine (~/.config/vodka); without one, VODKA's defaults apply.
+# Installed by components/gta6 on both PCs.
+# Usage: vodka-gta6 [--print-env]
+set -u
+vodka=/wdblack_4TB/Launchers/vodka
+config=$HOME/.config/vodka/launcher-config.json
+game="/wdblack_4TB/Games/Grand Theft Auto VI/game/game_scarlett_master.exe"
+unset LD_LIBRARY_PATH   # Steam's own libraries can break system tools
+
+mapfile -t c < <(python3 - "$config" <<'P'
+import json, sys
+try:
+    l = json.load(open(sys.argv[1]))["launch"]
+except (OSError, ValueError, KeyError):
+    l = {}
+print(l.get("console") or "series-s"); print(l.get("resolution") or ""); print(l.get("rt") or "")
+P
+)
+[[ -z ${LARP_RESOLUTION:-} && -n ${c[1]:-} && ${c[1]} == *x* ]] && export LARP_RESOLUTION=${c[1]}
+[[ -n ${c[2]:-} ]] && export LARP_RT=${c[2]}
+export LARP_PERF_OVERLAY=0 LARP_RAIN_FIX=1 LARP_ULTRAWIDE=0
+export LARP_DLSS_PATH=$vodka/dlss
+# DLSS frame generation. For more free VRAM: VODKA_FG=off vodka-gta6
+export LARP_FRAME_GENERATION=${VODKA_FG:-2x} LARP_FRAME_GENERATOR=dlss LARP_STREAMLINE_DIR=$vodka/streamline
+# Frame generation repeats a harmless Streamline error ~100 times a second.
+export LARP_LOG=${LARP_LOG:-info,larp_gpu::streamline=off}
+[[ -f ${game%/*}/bindings.ini ]] && export LARP_MNK_BINDINGS=${game%/*}/bindings.ini
+
+# Over the games share, Wine asks for free space hundreds of times a second;
+# components/nas builds a cache for that answer on the laptop.
+shim=$HOME/.local/lib/omarchy-nas/libstatfs-cache.so
+if [[ -f $shim && $(stat -f -c %T -- "$game" 2>/dev/null) == nfs ]]; then
+    export LD_PRELOAD="${LD_PRELOAD:-}:$shim"
+fi
+
+run=(bash "$vodka/linux/run.sh")
+args=("$game" -- --console "${c[0]:-series-s}" -- -skipToIIS)
+if [[ ${1:-} == --print-env ]]; then
+    env | grep '^LARP_' | sort
+    exec "${run[@]}" --print-env "${args[@]}"
+fi
+
+if [[ ! -f $game || ! -f $vodka/vodka.exe ]]; then
+    notify-send "VODKA" "GTA VI is not here: turn the desktop on, or download the game in the Games share widget." 2>/dev/null
+    echo "vodka-gta6: $game or $vodka is missing" >&2
+    exit 1
+fi
+
+if pgrep -f 'vodka\.exe run .*--execute' >/dev/null; then
+    notify-send "VODKA" "The game is already running." 2>/dev/null
+    exit 1
+fi
+
+# The live wallpaper holds about 1.7 GB of VRAM: stop it while playing.
+if systemctl --user -q is-active owed.service; then
+    systemctl --user stop owed.service
+    trap 'systemctl --user start owed.service' EXIT
+fi
+"${run[@]}" "${args[@]}"

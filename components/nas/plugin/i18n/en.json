@@ -55,5 +55,6 @@
   "action.laptop": "Laptop's",
   "action.delete": "Delete on both",
   "action.keep": "Bring back",
-  "row.laptop.games": "On the laptop: %1"
+  "row.laptop.games": "On the laptop: %1",
+  "travel.switching": "Travel mode: switching (Steam restarts)"
 }

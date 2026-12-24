@@ -59,6 +59,14 @@ PROTON = {"proton_9": "2805730", "proton_11": "4628710", "proton_experimental": 
 TOOL_NAME = re.compile(r"^(Proton\b|Steam Linux Runtime|Legacy Steam Runtime|Steamworks Common)")
 # Shortcuts that need more than the folder their program is in.
 EXTRA_FOLDERS = {"FIFA Mod Manager": ["FIFA 23", "FIFA 23 Mods"]}
+# Shortcuts that run a script of ours instead of a program in Games: what to
+# download, and where they keep saves when that is not a Proton prefix.
+# "process" finds the game when it was not started through Steam.
+SPECIAL = {
+    "vodka-gta6": {"appid": "4221280919", "folders": ["Games/Grand Theft Auto VI", "Launchers/vodka"],
+                   "saves": ".local/share/vodka/data", "process": (b"vodka.exe", b"--execute"),
+                   "ignore": ("*/settings.ini*", "*/nr-session.owner")},
+}
 # Per-machine graphics settings and rubbish inside a shortcut's prefix.
 SAVE_IGNORE = engine.IGNORE + (
     "*/temp/*", "*/hardwaresettings/*", "*/tasystemsettings.ini", "*/fifasetup.ini", "*/fc_setup.ini",
@@ -150,6 +158,10 @@ def running_apps(proc="/proc"):
                     args = f.read().split(b"\0")
             except OSError:
                 continue
+            for game in SPECIAL.values():
+                program, flag = game["process"]
+                if flag in args and any(a.endswith(program) for a in args):
+                    out.add(game["appid"])
             if b"SteamLaunch" in args:
                 out |= {a[6:].decode() for a in args if a.startswith(b"AppId=") and a[6:].isdigit()}
     return out
@@ -160,8 +172,8 @@ def steam_running():
 
 
 def shortcut_games(shortcuts_vdf, root):
-    """The shortcuts whose program is in <root>/Games: {appid: (name, folders)}.
-    Emulators, YARG and launchers outside that folder are left out: what they
+    """The shortcuts whose program is in <root>/Games, and the SPECIAL ones:
+    {appid: (name, folders)}. Emulators, YARG and launchers outside that folder are left out: what they
     need is not in one place."""
     import vdf
     try:
@@ -175,13 +187,18 @@ def shortcut_games(shortcuts_vdf, root):
         m = re.match(r'"([^"]+)"|(\S+)', exe)
         path = (m.group(1) or m.group(2)) if m else ""
         appid = int(s.get("appid") or 0) & 0xFFFFFFFF
+        name = str(s.get("AppName") or s.get("appname") or "")
+        special = SPECIAL.get(os.path.basename(path))
+        if special and special["appid"] == str(appid):
+            out[str(appid)] = (name, special["folders"])
+            continue
         if not appid or not path.startswith(f"{root}/Games/") or path.count("/") < f"{root}/Games/x/".count("/"):
             continue
         folder = path[len(f"{root}/Games/"):].split("/")[0]
         if folder in ("..", "."):
             continue
         folders = [folder] + EXTRA_FOLDERS.get(folder, [])
-        out[str(appid)] = (str(s.get("AppName") or s.get("appname") or folder), [f"Games/{f}" for f in folders])
+        out[str(appid)] = (name or folder, [f"Games/{f}" for f in folders])
     return out
 
 
@@ -193,7 +210,17 @@ def systemctl(*args, timeout=600):
     return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=timeout)
 
 
+def special_game(appid):
+    return next((g for g in SPECIAL.values() if g["appid"] == appid), {})
+
+
+def save_ignore(appid):
+    return SAVE_IGNORE + special_game(appid).get("ignore", ())
+
+
 def saves_dir(steam, appid):
+    if special_game(appid):
+        return os.path.join(HOME, special_game(appid)["saves"])
     return f"{steam}/steamapps/compatdata/{appid}/pfx/drive_c/users/steamuser"
 
 
@@ -273,13 +300,19 @@ class Server:
                 index = json.load(f)
             backup = f"{STATE}/backups/{appid}/{time.strftime('%Y%m%d-%H%M%S')}"
             for rel, item in index.items():
-                if engine.ignored(rel, SAVE_IGNORE):
+                if engine.ignored(rel, save_ignore(appid)):
+                    continue
+                if item["stat"] is None:
+                    path = engine.safe_join(mine, rel)
+                    if engine.file_stat(path) == item["expect"]:
+                        os.makedirs(os.path.dirname(f"{backup}/{rel}"), exist_ok=True)
+                        shutil.move(path, f"{backup}/{rel}")
                     continue
                 engine.copy_file(engine.safe_join(f"{box}/inbox/files", rel), engine.safe_join(mine, rel),
                                  item["stat"], item["expect"], f"{backup}/{rel}")
         mirror = f"{box}/pc"
         os.makedirs(mirror, exist_ok=True)
-        want, have = engine.scan(mine, SAVE_IGNORE), engine.scan(mirror, ())
+        want, have = engine.scan(mine, save_ignore(appid)), engine.scan(mirror, ())
         for rel, st in want.items():
             if have.get(rel) != st:
                 engine.copy_file(f"{mine}/{rel}", engine.safe_join(mirror, rel), st, have.get(rel))
@@ -415,12 +448,22 @@ class Client:
             self.mode["forced"] = forced and on
             save(f"{STATE}/mode.json", self.mode)
             return
+        self.switching = True
+        try:
+            self.switch(on, forced)
+        finally:
+            self.switching = False
+
+    switching = False
+
+    def switch(self, on, forced):
         had_steam = self.stop_steam()
         try:
             if on:
                 for d in ("common", "compatdata", "shadercache", "downloading"):
                     os.makedirs(f"{STORE}/{APPS}/{d}", exist_ok=True)
-                os.makedirs(f"{STORE}/Games", exist_ok=True)
+                for share in ("Games", "Launchers"):
+                    os.makedirs(f"{STORE}/{share}", exist_ok=True)
                 for tool in glob.glob(f"{DATA}/steam-tools/*/"):
                     os.makedirs(f"{STORE}/{APPS}/common/{os.path.basename(tool[:-1])}", exist_ok=True)
             else:
@@ -625,6 +668,8 @@ class Client:
         mine, box = saves_dir(STEAM, appid), f"{self.hub}/saves/{appid}"
         mirror = f"{box}/pc"
         base_path = self.base_path(key, "saves")
+        if special_game(appid) and os.path.isdir(mirror):
+            os.makedirs(mine, exist_ok=True)  # a prefix, instead, is Proton's to create
         if not os.path.isdir(mine) or not os.path.isdir(mirror):
             return
         if os.path.exists(f"{box}/inbox/index.json"):
@@ -634,32 +679,66 @@ class Client:
         remote = engine.scan(mirror, ())
         for rel, item in sent.items():
             if remote.get(rel) == item["stat"]:
-                base[rel] = [item["stat"], item["stat"]]
+                if item["stat"] is None:
+                    base.pop(rel, None)
+                else:
+                    base[rel] = [item["stat"], item["stat"]]
         if sent:
             save(base_path, base)
             os.unlink(f"{STATE}/sent/{appid}.json")
-        plan = engine.make_plan(base, engine.scan(mine, SAVE_IGNORE), remote)
-        engine.settle(plan, mine, mirror, winner)
-        if plan.conflicts:
-            times = [max((v[1] for v in side.values()), default=0) // 10 ** 9 for side in (plan.remote, plan.local)]
+        local = engine.scan(mine, save_ignore(appid))
+        plan = engine.settle(engine.make_plan(base, local, remote), mine, mirror)
+        here, there = plan.push + plan.deleted_local, plan.pull + plan.deleted_remote
+        # A session is a set of files: games rotate numbered saves, so files
+        # changed on both sides mean two sessions even if none is the same.
+        if not winner and (plan.conflicts or (here and there)):
+            times = [max((v[1] for v in side.values()), default=0) // 10 ** 9 for side in (remote, local)]
             if not g.get("save_conflict"):
                 notify(f"{g['name']} was played on both PCs", "Choose whose saves to keep in the Games share widget")
             self.set(key, save_conflict={"pc": times[0], "laptop": times[1]})
-            return  # all or nothing: half of each session would be neither
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        push, plan.push = plan.push, []
-        engine.apply(plan, mine, mirror, base, save=lambda: save(base_path, base),
-                     backup_local=f"{DATA}/backups/{key.replace(':', '-')}/{stamp}/saves")
-        index = {}
-        shutil.rmtree(f"{box}/inbox/files", ignore_errors=True)
-        for rel in push:
-            st = plan.local[rel]
-            if engine.copy_file(engine.safe_join(mine, rel), engine.safe_join(f"{box}/inbox/files", rel), st, None):
-                index[rel] = {"stat": st, "expect": plan.remote.get(rel)}
-        if index:
-            save(f"{STATE}/sent/{appid}.json", index)
-            save(f"{box}/inbox/index.json", index)
+            return
+        for rel in plan.adopt:
+            base[rel] = [local[rel], remote[rel]]
+        for rel in plan.drop:
+            base.pop(rel, None)
+        save(base_path, base)
+        winner = winner or ("local" if here else "remote" if there else None)
+        kept = {"local": local, "remote": remote}.get(winner)
+        if kept is not None:
+            if not kept:
+                raise ValueError("the saves to keep are empty; nothing was changed")
+            changed = [r for r in kept if r not in plan.adopt and local.get(r) != remote.get(r)]
+            extra = [r for r in {"local": remote, "remote": local}[winner] if r not in kept]
+            (self.take_saves if winner == "remote" else self.send_saves)(
+                key, mine, box, base, base_path, local, remote, changed, extra)
         self.set(key, save_conflict=None)
+
+    def take_saves(self, key, mine, box, base, base_path, local, remote, changed, extra):
+        backup = f"{DATA}/backups/{key.replace(':', '-')}/{time.strftime('%Y%m%d-%H%M%S')}/saves"
+        for rel in changed:
+            got = engine.copy_file(engine.safe_join(f"{box}/pc", rel), engine.safe_join(mine, rel), remote[rel],
+                                   local.get(rel), f"{backup}/{rel}")
+            if got is None:
+                raise Later("the saves changed during the sync")
+            base[rel] = [got, remote[rel]]
+        for rel in extra:
+            os.makedirs(os.path.dirname(f"{backup}/{rel}"), exist_ok=True)
+            os.replace(engine.safe_join(mine, rel), f"{backup}/{rel}")
+            base.pop(rel, None)
+        save(base_path, base)
+
+    def send_saves(self, key, mine, box, base, base_path, local, remote, changed, extra):
+        """The desktop's service puts them in place and backs up its own; the
+        base follows once its mirror shows it did (sent)."""
+        shutil.rmtree(f"{box}/inbox/files", ignore_errors=True)
+        index = {rel: {"stat": None, "expect": remote[rel]} for rel in extra}
+        for rel in changed:
+            if engine.copy_file(engine.safe_join(mine, rel), engine.safe_join(f"{box}/inbox/files", rel), local[rel], None) is None:
+                raise Later("the saves changed during the sync")
+            index[rel] = {"stat": local[rel], "expect": remote.get(rel)}
+        if index:
+            save(f"{STATE}/sent/{self.games[key]['appid']}.json", index)
+            save(f"{box}/inbox/index.json", index)
 
     def prefix_conflicts(self):
         """Steam games whose prefix changed on both PCs (omarchy-nas-prefixes)."""
@@ -749,7 +828,7 @@ class Client:
 
     def delete_copy(self, folder):
         """Delete one downloaded folder, and only ever that."""
-        if not re.fullmatch(rf"(Games|{APPS}/common)/[^/]+", folder) or folder.endswith(("/.", "/..")):
+        if not re.fullmatch(rf"(Games|Launchers|{APPS}/common)/[^/]+", folder) or folder.endswith(("/.", "/..")):
             raise ValueError(f"refusing to delete {folder}")
         path = f"{STORE}/{folder}"
         if os.path.islink(path) or os.path.realpath(path) != os.path.join(os.path.realpath(STORE), folder):
@@ -905,8 +984,12 @@ class Client:
                 self.set(key, state="paused", note="stopped; it continues where it was")
             return True
         if what == "travel":
-            self.halt()
-            self.travel(key == "on", forced=key == "on")
+            self.switching = True  # at once, so the widget shows the click landed
+            try:
+                self.halt()
+                self.travel(key == "on", forced=key == "on")
+            finally:
+                self.switching = False
             return True
         if what == "sync":
             self.sync_soon = True
@@ -953,6 +1036,15 @@ class Client:
                 say(f"command failed: {err}")
                 notify("Games share", str(err))
             os.unlink(path)
+
+    @staticmethod
+    def urgent(path):
+        """Travel mode and Cancel interrupt a running copy."""
+        try:
+            with open(path) as f:
+                return f.read().startswith(("travel", "cancel"))
+        except OSError:
+            return False
 
     def next_sync(self):
         now = time.monotonic()
@@ -1051,6 +1143,7 @@ class Client:
             spent = max(1, time.time() - job.pop("start"))
             job["rate"] = int(job["done"] / spent)
         return {"time": time.time(), "mode": self.mode["mode"], "reachable": self.reachable, "pc_off": self.pc_off,
+                "switching": self.switching,
                 "available": max(0, free + cache - KEEP_FREE), "job": job, "games": games}
 
     def watch(self):
@@ -1060,7 +1153,7 @@ class Client:
                     save(STATUS, self.status())
                 except (OSError, engine.Unavailable, RuntimeError, KeyError) as err:
                     say(f"status: {err}")
-                time.sleep(2)
+                time.sleep(1)
         threading.Thread(target=publish, daemon=True).start()
         if self.mode["mode"] == "travel" and systemctl("is-active", "-q", "omarchy-nas-travel.service").returncode:
             # A reboot brings the share's mounts back; go by where we are now.
@@ -1072,7 +1165,12 @@ class Client:
                 self.step()
             except (Later, engine.Unavailable, OSError, ValueError, subprocess.SubprocessError) as err:
                 say(f"waiting: {err}")
-            time.sleep(5)
+            for _ in range(20):  # a click in the widget does not wait for the next pass
+                if glob.glob(f"{STATE}/queue/*") and not self.busy():
+                    break
+                if any(self.urgent(p) for p in glob.glob(f"{STATE}/queue/*")):
+                    break
+                time.sleep(0.25)
 
 
 # --------------------------------------------------------------------- main --

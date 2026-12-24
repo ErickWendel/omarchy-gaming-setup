@@ -567,7 +567,7 @@ install_offline_root() {
   # them, attributes 3 s old at most, no FS-Cache (a download would fill it
   # with what is on the SSD anyway), and soft, so leaving home ends a copy
   # with an error instead of hanging it. Copies are renamed into place whole.
-  for share in SteamLibrary Games; do
+  for share in SteamLibrary Games Launchers; do
     [[ " ${nas_shares[*]} " == *" $share "* ]] || continue
     path=/run/omarchy-nas/sync/$share
     unit=$(mount_unit_name "$path" .mount)
@@ -871,7 +871,7 @@ EOF
     as_root "$systemctl_cmd" start --no-block omarchy-nas-prefixes.service || say "omarchy-nas-prefixes did not start; see journalctl -u omarchy-nas-prefixes"
   fi
 
-  for share in SteamLibrary Games; do
+  for share in SteamLibrary Games Launchers; do
     [[ " ${nas_shares[*]} " == *" $share "* ]] || continue
     as_root "$systemctl_cmd" enable "$(mount_unit_name "/run/omarchy-nas/sync/$share" .mount)" >/dev/null 2>&1
     as_root "$systemctl_cmd" start "$(mount_unit_name "/run/omarchy-nas/sync/$share" .mount)" || say "could not mount the sync's view of $share yet"
@@ -1003,7 +1003,7 @@ case "$role:$action" in
     "$systemctl_cmd" --user disable --now omarchy-nas-offline.service 2>/dev/null
     rm -f -- "$user_unit_dir/omarchy-nas-offline.service"
     as_root "$systemctl_cmd" disable --now omarchy-nas-cache-space.timer omarchy-nas-offline-binds.service 2>/dev/null
-    for name in SteamLibrary Games; do
+    for name in SteamLibrary Games Launchers; do
       name=$(mount_unit_name "/run/omarchy-nas/sync/$name" .mount)
       as_root "$systemctl_cmd" disable --now "$name" 2>/dev/null
       as_root rm -f -- "$unit_dir/$name"

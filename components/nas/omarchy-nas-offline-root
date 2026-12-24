@@ -140,13 +140,13 @@ def wanted_binds():
             lines = f.read().splitlines()
     except OSError:
         return set()
-    return {n for n in lines if re.fullmatch(rf"(Games|{APPS}/common)/[^/\0]+", n) and not n.endswith(("/.", "/.."))}
+    return {n for n in lines if re.fullmatch(rf"(Games|Launchers|{APPS}/common)/[^/\0]+", n) and not n.endswith(("/.", "/.."))}
 
 
 def binds():
     want = wanted_binds()
     have = {p[len(ROOT) + 1:] for p, t in mounts() if t not in ("nfs", "nfs4", "autofs")
-            and re.fullmatch(rf"{re.escape(ROOT)}/(Games|{APPS}/common)/[^/]+", p)}
+            and re.fullmatch(rf"{re.escape(ROOT)}/(Games|Launchers|{APPS}/common)/[^/]+", p)}
     ours = {h for h in have if os.path.isdir(f"{STORE}/{h}")}
     for name in sorted(ours - want):
         detach(f"{ROOT}/{name}")

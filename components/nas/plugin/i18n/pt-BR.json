@@ -51,5 +51,6 @@
   "action.laptop": "Do notebook",
   "action.delete": "Apagar nos dois",
   "action.keep": "Trazer de volta",
-  "row.laptop.games": "No notebook: %1"
+  "row.laptop.games": "No notebook: %1",
+  "travel.switching": "Modo viagem: alternando (a Steam reinicia)"
 }

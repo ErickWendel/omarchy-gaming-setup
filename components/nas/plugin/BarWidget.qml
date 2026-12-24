@@ -50,6 +50,8 @@ BarWidget {
   // the names the laptop reported; the controls are on the laptop.
   readonly property var offline: info.offline || null
   readonly property bool manages: info.role === "client" && offline !== null
+  // Everything but Travel mode and Cancel needs the desktop.
+  readonly property bool atHome: manages && offline.reachable === true && offline.mode === "home"
   readonly property var games: manages ? (offline.games || []) : []
   readonly property var job: manages ? (offline.job || null) : null
   property string confirming: ""
@@ -171,7 +173,7 @@ BarWidget {
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(6)
         Button {
-          visible: root.offline.reachable && (row.modelData.state === "remote" || row.modelData.state === "paused")
+          visible: root.atHome && (row.modelData.state === "remote" || row.modelData.state === "paused")
           bordered: true
           text: strings.t(row.modelData.state === "paused" ? "action.resume" : "action.download")
           onClicked: root.act(["download", row.key])
@@ -183,7 +185,7 @@ BarWidget {
           onClicked: root.act(["cancel", row.key])
         }
         Button {
-          visible: root.offline.reachable && root.offline.mode === "home" && !row.working
+          visible: root.atHome && !row.working
             && ["synced", "paused", "error"].indexOf(row.modelData.state) >= 0
           bordered: true
           active: root.confirming === row.key
@@ -191,7 +193,7 @@ BarWidget {
           onClicked: { if (root.confirming === row.key) root.act(["remove", row.key]); else root.confirming = row.key }
         }
         Button {
-          visible: root.offline.reachable && row.modelData.state === "laptop" && !row.working
+          visible: root.atHome && row.modelData.state === "laptop" && !row.working
           bordered: true
           text: strings.t("action.copy")
           onClicked: root.act(["copy-to-pc", row.key])
@@ -215,7 +217,7 @@ BarWidget {
         : strings.t("ask.files")
     }
     Row {
-      visible: row.modelData.saves !== null || row.modelData.conflict
+      visible: root.atHome && (row.modelData.saves !== null || row.modelData.conflict)
       spacing: Style.space(6)
       Button { bordered: true; text: strings.t("action.pc"); onClicked: root.act(["resolve", row.key, "pc"]) }
       Button { bordered: true; text: strings.t("action.laptop"); onClicked: root.act(["resolve", row.key, "laptop"]) }
@@ -227,7 +229,7 @@ BarWidget {
       text: strings.t("ask.deleted").arg(row.modelData.deleted)
     }
     Row {
-      visible: row.modelData.deleted > 0
+      visible: root.atHome && (row.modelData.deleted > 0)
       spacing: Style.space(6)
       Button { bordered: true; text: strings.t("action.delete"); onClicked: root.act(["deletions", row.key, "apply"]) }
       Button { bordered: true; text: strings.t("action.keep"); onClicked: root.act(["deletions", row.key, "keep"]) }
@@ -263,6 +265,30 @@ BarWidget {
         font.family: Style.font.family
         font.pixelSize: Style.font.body
       }
+      Item {
+        width: parent.width
+        height: travelSwitch.implicitHeight
+        visible: root.manages
+        Label {
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: strings.t(root.manages && root.offline.switching === true ? "travel.switching" : "travel.label")
+        }
+        ToggleSwitch {
+          id: travelSwitch
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          busy: root.manages && root.offline.switching === true
+          checked: root.manages && root.offline.mode === "travel"
+          onToggled: root.act(["travel", root.offline.mode === "travel" ? "off" : "on"])
+        }
+      }
+      Label {
+        width: parent.width
+        visible: root.manages && root.offline.pc_off === true
+        color: Commons.Color.urgent
+        text: strings.t("travel.off.home")
+      }
       Repeater {
         model: root.rows
         delegate: Text {
@@ -276,29 +302,6 @@ BarWidget {
           font.family: Style.font.family
           font.pixelSize: Style.font.body
         }
-      }
-      Item {
-        width: parent.width
-        height: travelSwitch.implicitHeight
-        visible: root.manages
-        Label {
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          text: strings.t("travel.label")
-        }
-        ToggleSwitch {
-          id: travelSwitch
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          checked: root.manages && root.offline.mode === "travel"
-          onToggled: root.act(["travel", root.offline.mode === "travel" ? "off" : "on"])
-        }
-      }
-      Label {
-        width: parent.width
-        visible: root.manages && root.offline.pc_off === true
-        color: Commons.Color.urgent
-        text: strings.t("travel.off.home")
       }
       Label {
         width: parent.width

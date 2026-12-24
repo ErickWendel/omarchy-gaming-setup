@@ -194,6 +194,7 @@ Then verify the hardware with [`TESTING.md`](TESTING.md).
 | NFS Underground 2 | [`components/nfsu2`](components/nfsu2/README.md) | Pinnacle of View files, patched DXVK, Khronos `vulkan-1.dll`, ReShade Vulkan layer and prefix overrides |
 | NFS Most Wanted | [`components/nfsmw`](components/nfsmw/README.md) | non-Steam shortcut on UMU-Proton 10, Microsoft `d3dcompiler_47` for the repack's ReShade, optional Pinnacle of View (with revert), prefix overrides, G923 wheel bridge and launch wrapper |
 | F1 2020 | [`components/f1-2020`](components/f1-2020/README.md) | G923 brake rebound to the axis Wine gives it, UDP telemetry on, rev-light bridge service for logi-tf-sim |
+| GTA VI | [`components/gta6`](components/gta6/gta6.sh) | umu-launcher and the script its Steam shortcut runs; the game and VODKA come from the games disk, shared or downloaded |
 | PCSX2 with DLSS 5 | [`components/pcsx2-dlss5`](components/pcsx2-dlss5/README.md) | Windows PCSX2 2.8.1 in its own prefix, ReShade with DLSSNR Linux and iMMERSE Launchpad, Microsoft runtime DLLs, `omarchy-pcsx2-dlss5` launcher |
 | Steam helper | `components/steam/helper.sh` | pinned `ps5-steam-big-picture` monitor service |
 | Steam guest account | [`components/steam-guest`](components/steam-guest/README.md) | `STEAM_GUEST_USER` account with no password, sudo or SSH: a clean Omarchy desktop on your Steam install (one Steam to maintain), own copies of the Proton prefixes |
