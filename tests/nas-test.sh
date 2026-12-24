@@ -164,6 +164,9 @@ for unit in omarchy-nas-travel.service omarchy-nas-offline-binds.service omarchy
   'run-omarchy\x2dnas-sync-SteamLibrary.mount' 'run-omarchy\x2dnas-sync-Games.mount'; do
   [[ -f $cunits/$unit ]] || fail "$unit not written"
 done
+for u in omarchy-nas-prefixes.service omarchy-nas-offline-binds.service 'run-omarchy\x2dnas-lease.mount' 'run-omarchy\x2dnas-compatdata.mount' 'run-omarchy\x2dnas-sync-Games.mount'; do
+  grep -qF 'ConditionPathExists=!/run/omarchy-nas/travel' "$(find "$root" -type f | grep -F "/$u" | head -1)" || fail "$u would start in travel mode"
+done
 grep -q 'omarchy-nas-travel.service' "$root/cfs/etc/polkit-1/rules.d/50-omarchy-nas-offline.rules" || fail "polkit rule not written"
 [[ -f $root/cfs/usr/local/lib/omarchy-nas/omarchy_nas_sync.py && -f $root/cuser/omarchy-nas-offline.service ]] || fail "offline games service not installed"
 out=$(client install 2>&1)
@@ -231,7 +234,7 @@ ln -s "$ns/secret" "$ns/data/offline/Games/Link"; mkdir "$ns/games/Games/Link"
 printf 'NAS_ROLE=client\nNAS_SERVER=\nNAS_ROOT=%s\nNAS_SHARES="SteamLibrary Games Emulation"\nNAS_USER=root\n' "$ns/games" >"$ns/conf"
 cat >"$ns/run" <<EOF
 set -euo pipefail
-export PATH="$bin:\$PATH" OMARCHY_NAS_CONF="$ns/conf" OMARCHY_NAS_DATA="$ns/data" OMARCHY_NAS_OFFLINE_STATE="$ns/state"
+export PATH="$bin:\$PATH" OMARCHY_NAS_CONF="$ns/conf" OMARCHY_NAS_DATA="$ns/data" OMARCHY_NAS_OFFLINE_STATE="$ns/state" OMARCHY_NAS_TRAVEL_FLAG="$ns/run-flag/travel"
 is() { [[ \$(cat "$ns/games/\$1") == "\$2" ]] || { echo "\$1 is not the \$2's (\$3)"; exit 1; }; }
 h="$nas/omarchy-nas-offline-root"
 printf '%s\n' "$apps/common/Ten" Games/Link Games/../../secret /etc Games >"$ns/state/binds"
@@ -239,9 +242,9 @@ printf '%s\n' "$apps/common/Ten" Games/Link Games/../../secret /etc Games >"$ns/
 ! grep -qE "$ns/(secret|games/Games/Link)" /proc/self/mountinfo || { echo "a link or an outside path was mounted"; exit 1; }
 "\$h" binds; [[ \$(grep -c "common/Ten " /proc/self/mountinfo) == 1 ]] || { echo "bound twice"; exit 1; }
 : >"$ns/state/binds"; "\$h" binds; is $apps/common/Ten/f pc unbound
-"\$h" travel-on
+"\$h" travel-on; [[ -e $ns/run-flag/travel ]] || { echo "no travel flag"; exit 1; }
 is $apps/common/Ten/f laptop travel; is Games/Mod/f laptop travel; is $apps/compatdata/10/f save travel; is $apps/common/Runtime/f tool travel
-"\$h" travel-off
+"\$h" travel-off; [[ ! -e $ns/run-flag/travel ]] || { echo "travel flag left behind"; exit 1; }
 is $apps/common/Ten/f pc home; is Games/Mod/f pc home
 ! grep -q "$ns/games" /proc/self/mountinfo || { echo "mounts left behind"; exit 1; }
 EOF

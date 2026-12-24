@@ -40,6 +40,9 @@ cache_image=$rootfs/var/cache/omarchy-nas-fscache.img
 cache_dir=/var/cache/fscache
 cachefilesd_conf=$rootfs/etc/cachefilesd.conf
 lease_dir=/run/omarchy-nas/lease
+# There while in travel mode (omarchy-nas-offline-root): the units that need
+# the desktop's share stay off.
+travel_flag=/run/omarchy-nas/travel
 lease_unit='run-omarchy\x2dnas-lease.mount'
 wifi_conf=$rootfs/etc/modprobe.d/omarchy-nas-wifi.conf
 sysctl_conf=$rootfs/etc/sysctl.d/90-omarchy-nas.conf
@@ -174,6 +177,10 @@ install_bar_plugin() {
   if ! diff -rq "$component_dir/plugin" "$plugin_dir" >/dev/null 2>&1; then
     mkdir -p -- "$plugin_dir" && cp -r -- "$component_dir/plugin/." "$plugin_dir/" || die "cannot install $plugin_dir"
     say "Installed the Games share bar plugin ($plugin_dir)"
+    # A running shell keeps the old widget; only the live install may reload it.
+    if [ -z "${OMARCHY_NAS_PLUGIN_DIR:-}" ] && command -v omarchy-restart-shell >/dev/null 2>&1; then
+      omarchy-restart-shell >/dev/null 2>&1 || say "Reload the bar to see the new widget: omarchy restart shell"
+    fi
   fi
   if command -v "$bar_cmd" >/dev/null 2>&1 && ! grep -q "$plugin_id" "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
     sleep 2 # the shell picks the new plugin folder up first
@@ -395,6 +402,7 @@ install_local_tools() {
     put "$unit_dir/$unit" 644 <<UNIT
 [Unit]
 Description=Laptop-local Steam runtime over the shared $tool
+ConditionPathExists=!$travel_flag
 BindsTo=$share_unit
 After=$share_unit
 
@@ -453,6 +461,7 @@ install_local_prefixes() {
   put "$unit_dir/$view_unit" 644 <<UNIT
 [Unit]
 Description=The desktop's Proton prefixes, as the prefix sync sees them
+ConditionPathExists=!$travel_flag
 BindsTo=$share_unit
 After=$share_unit
 
@@ -466,6 +475,7 @@ UNIT
   put "$unit_dir/omarchy-nas-prefixes.service" 644 <<UNIT
 [Unit]
 Description=Run the shared games' Proton prefixes from the laptop
+ConditionPathExists=!$travel_flag
 BindsTo=$share_unit
 After=$share_unit $view_unit
 Wants=$view_unit
@@ -484,6 +494,7 @@ UNIT
   put "$unit_dir/omarchy-nas-prefixes-sync.service" 644 <<UNIT
 [Unit]
 Description=Upload changed Proton prefixes to the desktop
+ConditionPathExists=!$travel_flag
 Requisite=omarchy-nas-prefixes.service
 After=omarchy-nas-prefixes.service
 
@@ -630,6 +641,7 @@ install_offline_root() {
     put "$unit_dir/$unit" 644 <<UNIT
 [Unit]
 Description=The desktop's $share, as the offline games sync sees it
+ConditionPathExists=!$travel_flag
 BindsTo=$share_unit
 After=$share_unit
 
@@ -659,6 +671,7 @@ UNIT
   put "$unit_dir/omarchy-nas-offline-binds.service" 644 <<UNIT
 [Unit]
 Description=Play the downloaded games from the laptop at home
+ConditionPathExists=!$travel_flag
 After=$share_unit
 
 [Service]
@@ -859,6 +872,7 @@ EOF
   put "$unit_dir/$lease_unit" 644 <<EOF
 [Unit]
 Description=Hold an NFSv4 lease on the desktop while its games are mounted
+ConditionPathExists=!$travel_flag
 Wants=network-online.target
 After=network-online.target
 StopWhenUnneeded=yes

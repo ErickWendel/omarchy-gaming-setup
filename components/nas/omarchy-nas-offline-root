@@ -21,6 +21,7 @@ import time
 
 CONF = os.environ.get("OMARCHY_NAS_CONF", "/etc/omarchy-nas.conf")
 CACHE_DIR = os.environ.get("OMARCHY_NAS_CACHE_DIR", "/var/cache/fscache")
+FLAG = os.environ.get("OMARCHY_NAS_TRAVEL_FLAG", "/run/omarchy-nas/travel")
 APPS = "SteamLibrary/steamapps"
 GB = 1024 ** 3
 KEEP_FREE = 50 * GB
@@ -65,8 +66,8 @@ def mounts():
 
 def detach(path, force=False):
     """umount2 itself: umount(8) may ask a dead server about the path first."""
-    if force:
-        libc.umount2(os.fsencode(path), MNT_FORCE | UMOUNT_NOFOLLOW)
+    if force and libc.umount2(os.fsencode(path), MNT_FORCE | UMOUNT_NOFOLLOW) == 0:
+        return
     if libc.umount2(os.fsencode(path), MNT_DETACH | UMOUNT_NOFOLLOW):
         err = ctypes.get_errno()
         say(f"cannot unmount {path}: {os.strerror(err)}")
@@ -99,9 +100,21 @@ def reachable():
         return False
 
 
+def share_units():
+    out = subprocess.run(["systemctl", "show", "--value", "-p", "BoundBy", *[unit(f"{ROOT}/{s}", "mount") for s in SHARES]],
+                         capture_output=True, text=True, check=False).stdout
+    return sorted({w.strip('"').replace("\\\\", "\\") for w in out.split()})
+
+
 def travel_on():
     if reachable():  # leaving on purpose: send the last saves first
         systemctl("stop", "omarchy-nas-prefixes.service")
+    # To systemd the laptop's folder on the same path is the share again: what
+    # belongs to the share (nas.sh) checks this file, or it would mount the
+    # desktop anew, and hang once the desktop is gone.
+    os.makedirs(os.path.dirname(FLAG), exist_ok=True)
+    open(FLAG, "w").close()
+    bound = share_units()
     systemctl("stop", "--no-block", *[unit(f"{ROOT}/{s}", "automount") for s in SHARES])
     time.sleep(1)
     nfs = [(p, t) for p, t in mounts() if t in ("nfs", "nfs4") and (p.startswith(f"{ROOT}/") or p.startswith("/run/omarchy-nas/"))]
@@ -110,6 +123,10 @@ def travel_on():
     for point, kind in reversed(mounts()):
         if kind == "autofs" and point in [f"{ROOT}/{s}" for s in SHARES]:
             detach(point)
+    # systemd unmounts what was bound to the share; let it finish before the
+    # laptop's folders take those paths, or it unmounts them instead.
+    if bound:
+        systemctl("stop", *bound)
     for share in SHARES:
         if any(p == f"{ROOT}/{share}" for p, _ in mounts()):
             raise SystemExit(f"{ROOT}/{share} is still mounted")
@@ -130,6 +147,8 @@ def travel_off():
             detach(f"{ROOT}/{share}")
             if len(mounts()) == before:
                 raise SystemExit(f"{ROOT}/{share} could not be unmounted")
+    if os.path.exists(FLAG):
+        os.unlink(FLAG)
     systemctl("start", *[unit(f"{ROOT}/{s}", "automount") for s in SHARES])
     systemctl("start", unit(f"{ROOT}/SteamLibrary", "mount"))
 
