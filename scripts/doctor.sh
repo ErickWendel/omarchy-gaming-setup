@@ -93,6 +93,7 @@ component "F1 2020" "$repo_dir/components/f1-2020/f1-2020.sh" check
 component "GTA VI" "$repo_dir/components/gta6/gta6.sh" check
 component "PCSX2 with DLSS 5" "$repo_dir/components/pcsx2-dlss5/pcsx2-dlss5.sh" check
 component YARG "$repo_dir/components/yarg/install.sh" check
+component "YARG instruments" "$repo_dir/components/yarg/install-instruments.sh" check
 component Storage "$repo_dir/scripts/storage.sh" check
 component "Desktop entries" desktop_entries_check
 

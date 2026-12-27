@@ -109,7 +109,9 @@ GH drum kit `12ba:0120` and GH5 guitars `12ba:0100`) and Wii Rock Band ones
 (`1bad:*`) are recognised by YARG from their raw HID reports. Proton's
 winebus (and the Linux build) read them from `/dev/hidraw*`, which is
 root-only by default; without access they show up as plain joysticks or not
-at all. `install-instruments.sh` installs `71-omarchy-yarg-instruments.rules`
+at all. `install-instruments.sh` (run by `setup.sh` as the "YARG
+instruments" module, checked by `scripts/doctor.sh`) installs
+`71-omarchy-yarg-instruments.rules`
 (tags those nodes `uaccess`, needs sudo); `install-instruments.sh check`
 lists connected instruments and whether they are readable.
 
