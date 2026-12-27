@@ -47,6 +47,11 @@ not in this repository (third-party or proprietary) are read from local files:
    dotnet48` into the prefix with protontricks if `winetricks.log` lacks
    them, then sets the prefix to `win10`.
 
+The wrapper also runs `omarchy-match-resolution` (`components/steam`) before the
+game, so it starts at the resolution of the ultrawide, or of the focused monitor
+when the ultrawide is not connected. Assetto Corsa Competizione (`805550`) uses
+the same wrapper; its window rule is in `components/hypr/gaming.lua`.
+
 ## New prefix (manual, once)
 
 CSP only patched the game in a prefix created by GE-Proton9-20 and then run

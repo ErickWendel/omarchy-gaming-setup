@@ -43,6 +43,11 @@ o.window({ class = "steam_app_3000485560", title = "DLSS 5 Feed host.*" }, {
 -- Steam had focus); pin it to the ultrawide, the game's output monitor 1.
 o.window({ class = "steam_app_1080110", title = "F1 2020.*" }, { monitor = ultrawide, fullscreen = true })
 
+-- Assetto Corsa Competizione opened on whichever monitor had focus, then
+-- jumped to the ultrawide during the intro and froze there. The original
+-- Assetto Corsa has its own rules (components/assetto-corsa).
+o.window({ class = "^steam_app_805550$", title = "^AC2.*" }, { monitor = ultrawide, fullscreen = true })
+
 -- Americas Launcher (native Linux AppImage) opens tiled into whatever space is
 -- left. Float it at a usable size, centered on the ultrawide.
 o.window({ class = "^AmericasLauncher$", title = "^Americas Launcher$" }, {

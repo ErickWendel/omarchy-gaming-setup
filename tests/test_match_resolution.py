@@ -183,6 +183,32 @@ class FifaConfigTests(unittest.TestCase):
             self.assertIn("2560", paths[FIFA.other_paths[0]].read_text())
 
 
+AC = MATCH.GAMES["244210"]
+AC_INI = "[ASSETTOCORSA]\r\nWIDTH=5\r\n\r\n[VIDEO]\r\nFULLSCREEN=1\r\nHEIGHT=1440\r\nWIDTH=3440\r\n\r\n[X]\r\nHEIGHT=7\r\n"
+ACC = MATCH.GAMES["805550"]
+ACC_JSON = """{
+\t"graphicOptions":
+\t{
+\t\t"resolution":
+\t\t{
+\t\t\t"x": 3440,
+\t\t\t"y": 1440
+\t\t},
+\t\t"mirrorsResolution": 1
+\t}
+}"""
+
+
+class AssettoConfigTests(unittest.TestCase):
+    def test_only_the_video_section_changes(self):
+        want = AC_INI.replace("HEIGHT=1440", "HEIGHT=1080").replace("WIDTH=3440", "WIDTH=1920")
+        self.assertEqual(MATCH.apply_resolution(AC_INI, AC, 1920, 1080), want)
+
+    def test_competizione_menu_settings(self):
+        want = ACC_JSON.replace("3440", "1920").replace("1440", "1080")
+        self.assertEqual(MATCH.apply_resolution(ACC_JSON, ACC, 1920, 1080), want)
+
+
 class LaunchOptionTests(unittest.TestCase):
     wrapper = "/home/u/.local/bin/omarchy-match-resolution"
 

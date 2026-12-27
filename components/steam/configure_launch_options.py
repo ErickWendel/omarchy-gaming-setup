@@ -118,7 +118,9 @@ def main() -> int:
     games = MATCH_RESOLUTION.GAMES
     with args.localconfig.open(encoding="utf-8") as stream:
         localconfig = vdf.load(stream)
-    steam_changed = configure(localconfig, str(args.wrapper), [a for a, g in games.items() if not g.shortcut])
+    steam_changed = configure(
+        localconfig, str(args.wrapper), [a for a, g in games.items() if not (g.shortcut or g.has_wrapper)]
+    )
     shortcuts_path = args.localconfig.with_name("shortcuts.vdf")
     shortcuts, shortcuts_changed = {}, []
     if shortcuts_path.is_file():

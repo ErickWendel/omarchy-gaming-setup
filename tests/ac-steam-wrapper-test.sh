@@ -30,6 +30,10 @@ wait
 EOF
 chmod +x "$test_root/launch"
 
+# Stands in for omarchy-match-resolution, which execs its arguments.
+printf '#!/bin/sh\necho ran >"%s/match.log"\nexec "$@"\n' "$test_root" >"$test_root/match"
+chmod +x "$test_root/match"
+export AC_MATCH_RESOLUTION="$test_root/match"
 export AC_POLL_SECONDS=0.2 AC_EXIT_POLLS=3 STEAM_COMPAT_DATA_PATH="$test_root/pfxroot"
 
 # Game exits while the relay is still up: the wrapper kills the prefix.
@@ -39,6 +43,8 @@ timeout 20 "$wrapper" "$test_root/launch" "$proton_dir/proton" waitforexitandrun
 ((SECONDS - start < 10)) || fail "wrapper waited for the relay"
 grep -Fxq "$test_root/pfxroot/pfx -k" "$test_root/wineserver.log" || fail "prefix not killed"
 kill -0 "$(<"$test_root/relay.pid")" 2>/dev/null && fail "relay left running"
+
+[[ -s $test_root/match.log ]] || fail "resolution not matched before the launch"
 
 # While the game runs, the prefix is left alone.
 rm -f "$test_root/wineserver.log"
@@ -54,5 +60,10 @@ printf '#!/bin/sh\nexit 7\n' >"$test_root/launch"
 status=0
 "$wrapper" "$test_root/launch" "$proton_dir/proton" >/dev/null || status=$?
 ((status == 7)) || fail "exit status not kept: $status"
+
+# Without the tool the game still starts.
+status=0
+AC_MATCH_RESOLUTION="$test_root/missing" "$wrapper" "$test_root/launch" "$proton_dir/proton" >/dev/null || status=$?
+((status == 7)) || fail "launch without the resolution tool failed: $status"
 
 echo "ac-steam-wrapper tests passed"
