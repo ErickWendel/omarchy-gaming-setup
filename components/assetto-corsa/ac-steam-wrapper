@@ -41,6 +41,11 @@ game_running() {
   return 1
 }
 
+# Match the saved resolution to the monitor first; the tool then execs the
+# launch command, so the process tree stays the same.
+match=${AC_MATCH_RESOLUTION:-$HOME/.local/bin/omarchy-match-resolution}
+[[ -x $match ]] && set -- "$match" "$@"
+
 "$@" &
 child=$!
 seen=0 missing=0

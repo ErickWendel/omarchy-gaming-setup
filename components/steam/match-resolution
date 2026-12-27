@@ -41,6 +41,9 @@ class GameConfig:
     # Start of the Hyprland description of the monitor its window rule in
     # components/hypr/gaming.lua names; empty when it opens on the focused one.
     monitor: str = ""
+    # Started by ac-steam-wrapper, which runs this tool itself; its launch
+    # options need no other wrapper.
+    has_wrapper: bool = False
 
 
 GAMES = {
@@ -85,6 +88,30 @@ GAMES = {
         width_template=r"\g<1>{}",
         height_template=r"\g<1>{}",
         shortcut=True,
+    ),
+    # Content Manager reads this file and starts the race with it.
+    "244210": GameConfig(
+        name="Assetto Corsa",
+        prefix_path="drive_c/users/steamuser/Documents/Assetto Corsa/cfg/video.ini",
+        width_pattern=r"(?m)(^\[VIDEO\][^\[]*?^WIDTH=)\d+",
+        height_pattern=r"(?m)(^\[VIDEO\][^\[]*?^HEIGHT=)\d+",
+        width_template=r"\g<1>{}",
+        height_template=r"\g<1>{}",
+        monitor="LG Electronics LG ULTRAWIDE",
+        has_wrapper=True,
+    ),
+    "805550": GameConfig(
+        name="Assetto Corsa Competizione",
+        prefix_path=(
+            "drive_c/users/steamuser/Documents/Assetto Corsa Competizione/"
+            "Config/menuSettings.json"
+        ),
+        width_pattern=r'("resolution":\s*\{\s*"x":\s*)\d+',
+        height_pattern=r'("resolution":\s*\{\s*"x":\s*\d+,\s*"y":\s*)\d+',
+        width_template=r"\g<1>{}",
+        height_template=r"\g<1>{}",
+        monitor="LG Electronics LG ULTRAWIDE",
+        has_wrapper=True,
     ),
 }
 
