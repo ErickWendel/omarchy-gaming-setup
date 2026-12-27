@@ -40,11 +40,19 @@ class MonitorTests(unittest.TestCase):
             {"width": 3440, "height": 1440, "focused": False},
             {"width": 3840, "height": 2160, "focused": True},
         ]
-        self.assertEqual(MATCH.focused_monitor_size(monitors), (3840, 2160))
+        self.assertEqual(MATCH.monitor_size(monitors), (3840, 2160))
+
+    def test_pinned_monitor_wins_over_the_focused_one(self):
+        monitors = [
+            {"width": 1920, "height": 1080, "focused": True, "description": "BNQ BenQ GW2485TC 1"},
+            {"width": 3440, "height": 1440, "focused": False, "description": FORZA.monitor + " 303"},
+        ]
+        self.assertEqual(MATCH.monitor_size(monitors, FORZA.monitor), (3440, 1440))
+        self.assertEqual(MATCH.monitor_size(monitors[:1], FORZA.monitor), (1920, 1080))
 
     def test_rotated_monitor_swaps_dimensions(self):
         monitors = [{"width": 2560, "height": 1440, "focused": True, "transform": 1}]
-        self.assertEqual(MATCH.focused_monitor_size(monitors), (1440, 2560))
+        self.assertEqual(MATCH.monitor_size(monitors), (1440, 2560))
 
 
 class ForzaConfigTests(unittest.TestCase):
