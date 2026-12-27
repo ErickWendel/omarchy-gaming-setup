@@ -132,11 +132,13 @@ before starting YARG, then add the instrument under Profiles / Players.
 Bind the PS3 guitar through YARG's `PS3GuitarHeroGuitar` entry, not the
 generic `Linux::...GuitarHero5forPlayStationR3` joystick (no fret layout).
 Each dongle shows up twice: HIDrogen's raw HID device and the kernel's
-joystick node (`Linux::...`). Pressing a guitar button during the drums
-profile's Quick Bind attached the guitar's `Linux::...` joystick to the drums
-profile as a second device, so the guitar played into the drums player
-(2026-12-27, with a NullReferenceException in `ShowQuickBind`). The drums
-profile should list only `PS3FiveLaneDrumkit`; remove any other device from it.
+joystick node (`Linux::...`). On 2026-12-27 the drums profile picked up the
+guitar twice in a row (`PS3GuitarHeroGuitar` and its `Linux::...` joystick,
+with a NullReferenceException in `ShowQuickBind`), likely because the
+guitar's tilt sensor sends input all the time. The drums player then held the
+guitar, and YARG did not offer it to any other player. Connect the guitar
+profile first, then the drums, and keep the guitar still. The drums profile
+should list only `PS3FiveLaneDrumkit`; remove any other device from it.
 Identical dongles have no serial and YARG stores the same device hash for
 each, so with two guitar dongles plugged in and one guitar paired it may read
 the empty one (frets show nothing on the Binds screen). Unplug the unpaired
