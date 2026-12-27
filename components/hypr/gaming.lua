@@ -8,14 +8,15 @@ local ultrawide = "desc:LG Electronics LG ULTRAWIDE"
 -- Forza Horizon 5 (Proton) maps an empty, untitled window that takes
 -- fullscreen while the intro videos play, covering the game with black.
 -- Keep it out of the way, and open the titled game window fullscreen so the
--- intros are not shown in its small splash-sized window.
+-- intros are not shown in its small splash-sized window. omarchy-match-resolution
+-- saves the ultrawide's resolution for it, so pin it there too.
 o.window({ class = "steam_app_1551360", title = "^$" }, {
   float = true,
   size = { 1, 1 },
   no_focus = true,
   suppress_event = "fullscreen",
 })
-o.window({ class = "steam_app_1551360", title = ".+" }, { fullscreen = true })
+o.window({ class = "steam_app_1551360", title = ".+" }, { monitor = ultrawide, fullscreen = true })
 
 -- NFS Underground 2 (non-Steam shortcut SPEED2.exe) with Pinnacle of View:
 -- the DLSS add-on's 64-bit host opens its own screen-sized window, meant to

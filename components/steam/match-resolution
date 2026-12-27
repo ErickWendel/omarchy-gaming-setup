@@ -7,7 +7,8 @@ Under Proton, a game asking for an exclusive fullscreen mode other than the
 monitor's native one makes Wine emulate the mode change with an extra, empty
 fullscreen window that covers the game with black. The display changes
 between the 3440x1440 monitor and a 4K TV, so the game's saved resolution is
-rewritten to the focused Hyprland monitor before every launch.
+rewritten to the focused Hyprland monitor before every launch. A game whose
+window rule sends it to one monitor uses that monitor, if it is connected.
 
 Any failure is reported and the game still starts unchanged.
 """
@@ -37,6 +38,9 @@ class GameConfig:
     other_paths: tuple[str, ...] = ()
     # A non-Steam shortcut: its launch options are in shortcuts.vdf.
     shortcut: bool = False
+    # Start of the Hyprland description of the monitor its window rule in
+    # components/hypr/gaming.lua names; empty when it opens on the focused one.
+    monitor: str = ""
 
 
 GAMES = {
@@ -51,6 +55,7 @@ GAMES = {
         height_pattern=r'<ResolutionHeight value="\d+"/>',
         width_template='<ResolutionWidth value="{}"/>',
         height_template='<ResolutionHeight value="{}"/>',
+        monitor="LG Electronics LG ULTRAWIDE",
     ),
     # Cyberpunk keeps one "WIDTHxHEIGHT" string in UserSettings.json; each
     # pattern captures the text around the number it replaces.
@@ -88,9 +93,13 @@ def log(message: str) -> None:
     print(f"omarchy-match-resolution: {message}", file=sys.stderr, flush=True)
 
 
-def focused_monitor_size(monitors: list[dict]) -> tuple[int, int]:
-    """Return the focused monitor's mode size in physical pixels."""
-    monitor = next((m for m in monitors if m.get("focused")), None)
+def monitor_size(monitors: list[dict], pinned: str = "") -> tuple[int, int]:
+    """Return the pinned (else the focused) monitor's size in physical pixels."""
+    monitor = None
+    if pinned:
+        monitor = next((m for m in monitors if m.get("description", "").startswith(pinned)), None)
+    if monitor is None:
+        monitor = next((m for m in monitors if m.get("focused")), None)
     if monitor is None:
         monitor = monitors[0]
     width, height = int(monitor["width"]), int(monitor["height"])
@@ -157,7 +166,7 @@ def sync(environ=os.environ) -> None:
         log(f"{game.name}: no saved settings yet at {paths[0]}; launching unchanged")
         return
 
-    width, height = focused_monitor_size(read_monitors())
+    width, height = monitor_size(read_monitors(), game.monitor)
     changed = False
     for path in found:
         try:
