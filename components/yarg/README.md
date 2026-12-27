@@ -80,9 +80,11 @@ On Wayland, YARG opens on the display Unity saved, not the focused one, so the
 launcher adds `-monitor N` for the largest monitor (the ultrawide, or the TV
 on the laptop), or for
 `OMARCHY_YARG_MONITOR=<output>` (for example `HDMI-A-1`). Unity counts
-monitors from 1, left to right, not by Hyprland id: on the laptop the TV
-(HDMI-A-1, id 1) is left of the built-in screen, and id order opened YARG on
-the built-in screen (fixed 2026-12-27). Use
+monitors from 1 in the order Wayland announced them to clients, which is
+neither Hyprland's id order nor left to right: on the laptop the TV came
+first at one start and second at the next, after it reconnected when its
+Game Mode was switched on. The launcher reads that order from the Wayland
+registry itself (falling back to left to right; fixed 2026-12-27). Use
 `OMARCHY_YARG_BACKEND=x11` to go back to XWayland. A `-force-x11`,
 `-force-wayland` or `-monitor` argument always wins.
 

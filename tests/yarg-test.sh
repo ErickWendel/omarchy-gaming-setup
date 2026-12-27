@@ -110,11 +110,17 @@ echo '[{"id":0,"name":"HDMI-A-1","width":1920,"height":1080,"x":3440,"y":0},{"id
 EOF2
 chmod +x "$test_root/bin/hyprctl"
 loc="-download-location $OMARCHY_YARG_DIR"
-wl() { PATH="$test_root/bin:$PATH" OMARCHY_YARG_BACKEND=auto WAYLAND_DISPLAY=wayland-9 OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher" "$@"; }
+wl() { PATH="$test_root/bin:$PATH" OMARCHY_YARG_OUTPUT_ORDER=${OMARCHY_YARG_OUTPUT_ORDER-} OMARCHY_YARG_BACKEND=auto WAYLAND_DISPLAY=wayland-9 OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher" "$@"; }
 wl -x
 [[ $(cat "$test_root/ran") == "-force-wayland -force-glcore -monitor 1 $loc -x" ]] || fail "Wayland backend/largest monitor (left to right) not chosen: $(cat "$test_root/ran")"
 OMARCHY_YARG_MONITOR=HDMI-A-1 wl
 [[ $(cat "$test_root/ran") == "-force-wayland -force-glcore -monitor 2 $loc" ]] || fail "named monitor not chosen: $(cat "$test_root/ran")"
+# Unity counts in Wayland registry order when it is known: the TV announced
+# after the laptop screen is Unity's 2 even though it is on the left.
+OMARCHY_YARG_OUTPUT_ORDER="HDMI-A-1 DP-1" wl
+[[ $(cat "$test_root/ran") == "-force-wayland -force-glcore -monitor 2 $loc" ]] || fail "registry order not used: $(cat "$test_root/ran")"
+OMARCHY_YARG_OUTPUT_ORDER="eDP-1 DP-1" wl
+[[ $(cat "$test_root/ran") == "-force-wayland -force-glcore -monitor 1 $loc" ]] || fail "incomplete registry order not ignored: $(cat "$test_root/ran")"
 OMARCHY_YARG_MONITOR=nope wl
 [[ $(cat "$test_root/ran") == "-force-wayland -force-glcore $loc" ]] || fail "unknown monitor not ignored"
 wl -monitor 1
