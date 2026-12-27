@@ -98,6 +98,7 @@ case "$mode" in
     echo "Install ~/.local/bin/omarchy-pcsx2, apply PCSX2.ini settings, point PCSX2 shortcuts at it"
     echo "Install ~/.local/bin/omarchy-yarg and a YARG shortcut that runs it (shared with the guest)"
     component "Assetto Corsa"; "$repo_dir/components/assetto-corsa/assetto-corsa.sh" dry-run
+    component "Quest VR"; "$repo_dir/components/quest-vr/quest-vr.sh" dry-run
     component "Forza Horizon 5"; "$repo_dir/components/forza-horizon-5/forza-horizon-5.sh" dry-run
     component "NFS Underground 2"; "$repo_dir/components/nfsu2/nfsu2.sh" dry-run
     component "NFS Most Wanted"; "$repo_dir/components/nfsmw/nfsmw.sh" dry-run
@@ -145,6 +146,7 @@ case "$mode" in
     else
       failed+=(Steam PCSX2 "Assetto Corsa" "Forza Horizon 5" "NFS Most Wanted" YARG)
     fi
+    run "Quest VR" "$repo_dir/components/quest-vr/quest-vr.sh" install
     run "NFS Underground 2" "$repo_dir/components/nfsu2/nfsu2.sh" install
     run "F1 2020" "$repo_dir/components/f1-2020/f1-2020.sh" install
     run "GTA VI" "$repo_dir/components/gta6/gta6.sh" install
