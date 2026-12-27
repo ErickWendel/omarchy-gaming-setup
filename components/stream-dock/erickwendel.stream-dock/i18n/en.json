@@ -1,0 +1,11 @@
+{
+  "title": "Stream Dock",
+  "tooltip": "Stream Dock: %1",
+  "state.connected": "Dock connected",
+  "state.disconnected": "No dock connected",
+  "state.stopped": "Not running",
+  "menu.start": "Start Stream Dock",
+  "menu.show": "Show Stream Dock",
+  "menu.hide": "Hide Stream Dock",
+  "menu.quit": "Quit Stream Dock"
+}

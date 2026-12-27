@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Localhost HTTP shim for the Elgato Key Light Air MK.2 (Wi-Fi).
+
+The MK.2 firmware dropped the plain-HTTP REST API that every other Key Light
+exposes on :9123 and replaced it with JSON-RPC 2.0 over a mutual-TLS
+WebSocket. Nothing in the Omarchy light ecosystem (the nille.elgato-keylight
+bar widget included) speaks that transport. This daemon bridges the gap: it
+serves the *old* REST shapes on 127.0.0.1 and translates each call into a
+JSON-RPC request over the mTLS WebSocket to the real light, so an unmodified
+HTTP client sees an ordinary Key Light.
+
+    HTTP client ──http──▶ this bridge (127.0.0.1:9123) ──mTLS/wss──▶ light :9123
+
+Only the Python 3 standard library is used, so the component stays a copy-in
+with no build step and no pip install. The WebSocket client is a minimal
+RFC 6455 client (client-masked text frames, single request/response) rather
+than a dependency.
+
+Configuration (all optional, via environment):
+  OMARCHY_ELGATO_MK2_LISTEN  host:port to bind            (default 127.0.0.1:9123)
+  OMARCHY_ELGATO_MK2_HOST    light address, skips mDNS    (default: auto-discover)
+  OMARCHY_ELGATO_MK2_CERTS   dir with client-chain.pem +
+                             client.key                   (default ~/.local/share/omarchy-elgato/certs)
+
+The client certificate must be an Elgato-signed leaf (EKU clientAuth) plus the
+Elgato intermediate; see the component README for how install.sh mints it. No
+certificate material is shipped in this repository.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CERT_DIR = os.path.expanduser(
+    os.environ.get("OMARCHY_ELGATO_MK2_CERTS", "~/.local/share/omarchy-elgato/certs")
+)
+LIGHT_PORT = 9123
+CONNECT_TIMEOUT = 8.0
+RPC_TIMEOUT = 6.0
+DISCOVERY_TTL = 60.0  # re-browse mDNS at most this often
+
+
+# ---------------------------------------------------------------- discovery
+
+_disc_lock = threading.Lock()
+_disc_cache: dict[str, float | str | None] = {"host": None, "at": 0.0}
+
+
+def _browse_mk2_host() -> str | None:
+    """Return the IPv4 address of an MK.2 (TLS) light via avahi, or None.
+
+    The MK.2 is the _elg._tcp service whose TXT record carries a ``tls=`` key
+    (``tls=CERT_1_VER_EN``); the plain-HTTP lights have no such key. Picking by
+    that key means the bridge never grabs the wrong light on a network with a
+    mix of generations.
+    """
+    try:
+        out = subprocess.run(
+            ["avahi-browse", "-rtp", "_elg._tcp"],
+            capture_output=True, text=True, timeout=6,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        if not line.startswith("="):
+            continue
+        parts = line.split(";")
+        if len(parts) < 10 or parts[2] != "IPv4":
+            continue
+        addr, txt = parts[7].strip(), parts[9]
+        if "tls=" in txt and addr:
+            return addr
+    return None
+
+
+def light_host() -> str:
+    override = os.environ.get("OMARCHY_ELGATO_MK2_HOST", "").strip()
+    if override:
+        return override
+    now = time.time()
+    with _disc_lock:
+        host = _disc_cache["host"]
+        if host and now - float(_disc_cache["at"]) < DISCOVERY_TTL:
+            return str(host)
+        found = _browse_mk2_host()
+        if found:
+            _disc_cache["host"], _disc_cache["at"] = found, now
+            return found
+        if host:  # browse failed; fall back to the last good address
+            return str(host)
+    raise RuntimeError("no MK.2 light found via mDNS (set OMARCHY_ELGATO_MK2_HOST)")
+
+
+# ---------------------------------------------------------------- mTLS WS RPC
+
+
+def _ssl_context() -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    # The light's server cert is Elgato's own PKI with a CN that is not its
+    # address, so hostname/CA verification cannot apply; mutual auth is what
+    # the light actually enforces, via our client certificate.
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.load_cert_chain(
+        certfile=os.path.join(CERT_DIR, "client-chain.pem"),
+        keyfile=os.path.join(CERT_DIR, "client.key"),
+    )
+    return ctx
+
+
+class _WS:
+    """Minimal single-purpose RFC 6455 client over an mTLS socket."""
+
+    def __init__(self, host: str, port: int = LIGHT_PORT):
+        raw = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
+        self.sock = _ssl_context().wrap_socket(raw, server_hostname=host)
+        self.sock.settimeout(RPC_TIMEOUT)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(
+            f"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n".encode()
+        )
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("light closed during WebSocket handshake")
+            buf += chunk
+        if b" 101 " not in buf.split(b"\r\n", 1)[0] + b" ":
+            raise ConnectionError("light refused WebSocket upgrade: " +
+                                  buf.split(b"\r\n", 1)[0].decode("latin1", "replace"))
+
+    def _recv_exact(self, n: int) -> bytes:
+        b = b""
+        while len(b) < n:
+            chunk = self.sock.recv(n - len(b))
+            if not chunk:
+                raise ConnectionError("light closed connection")
+            b += chunk
+        return b
+
+    def _send_text(self, payload: bytes) -> None:
+        mask = os.urandom(4)
+        n = len(payload)
+        header = bytes([0x81])  # FIN + text
+        if n < 126:
+            header += bytes([0x80 | n])
+        elif n < 65536:
+            header += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(header + mask + masked)
+
+    def _recv_frame(self) -> tuple[int, bytes]:
+        h = self._recv_exact(2)
+        opcode = h[0] & 0x0F
+        ln = h[1] & 0x7F
+        if ln == 126:
+            ln = struct.unpack(">H", self._recv_exact(2))[0]
+        elif ln == 127:
+            ln = struct.unpack(">Q", self._recv_exact(8))[0]
+        data = self._recv_exact(ln) if ln else b""
+        return opcode, data
+
+    def rpc(self, method: str, params: dict | None = None) -> dict | None:
+        rid = str(uuid.uuid4())
+        msg: dict = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._send_text(json.dumps(msg).encode())
+        deadline = time.time() + RPC_TIMEOUT
+        while time.time() < deadline:
+            opcode, data = self._recv_frame()
+            if opcode == 0x8:  # close
+                raise ConnectionError("light closed the stream")
+            if opcode == 0x9:  # ping -> pong (unlikely on a one-shot call)
+                continue
+            if opcode not in (0x1, 0x2):
+                continue
+            try:
+                reply = json.loads(data)
+            except ValueError:
+                continue
+            if reply.get("id") == rid:  # skip notification.* frames
+                if "error" in reply:
+                    raise RuntimeError(f"light error: {reply['error']}")
+                return reply.get("result")
+        raise TimeoutError(f"no reply to {method}")
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# A single warm WebSocket is reused across requests. The TLS + WS handshake
+# costs ~1s, so opening one per call made a two-call widget poll (accessory-info
+# + lights) brush the client's timeout and the light flap to "unreachable". A
+# kept-open connection answers in tens of ms, like the light's own clients. The
+# lock serializes the request/response exchange over the shared socket.
+_conn_lock = threading.Lock()
+_conn: "_WS | None" = None
+
+
+def call_light(method: str, params: dict | None = None) -> dict | None:
+    """One RPC against the current light over the warm connection.
+
+    Retries once on a dead/stale socket by reconnecting; a second failure is
+    raised so the handler reports the light as unreachable.
+    """
+    global _conn
+    last: Exception | None = None
+    with _conn_lock:
+        for _ in range(2):
+            try:
+                if _conn is None:
+                    _conn = _WS(light_host())
+                return _conn.rpc(method, params)
+            except (OSError, ssl.SSLError, ConnectionError, TimeoutError, RuntimeError) as exc:
+                last = exc
+                if _conn is not None:
+                    _conn.close()
+                    _conn = None  # force a fresh connection on the retry
+    assert last is not None
+    raise last
+
+
+# ---------------------------------------------------------------- HTTP shim
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "omarchy-elgato-mk2-bridge"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # one concise line per request, to the journal
+        sys.stderr.write("%s %s\n" % (self.command, self.path))
+
+    def _json(self, status: int, obj) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _empty(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _read_body(self) -> dict | None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return None
+        try:
+            return json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            return None
+
+    # --- routing ---------------------------------------------------------
+
+    def do_GET(self):
+        try:
+            if self.path == "/elgato/lights":
+                self._json(200, call_light("get.elgato.lights"))
+            elif self.path == "/elgato/accessory-info":
+                self._json(200, self._accessory_info())
+            elif self.path == "/elgato/lights/settings":
+                self._json(200, call_light("get.elgato.lights.settings"))
+            else:
+                self._empty(404)
+        except Exception as exc:  # noqa: BLE001 - surface as a transport error
+            self._fail(exc)
+
+    def do_PUT(self):
+        try:
+            body = self._read_body()
+            if self.path == "/elgato/lights":
+                self._json(200, call_light("put.elgato.lights", body or {}))
+            elif self.path == "/elgato/accessory-info":
+                call_light("put.elgato.accessory-info", body or {})
+                self._json(200, self._accessory_info())
+            else:
+                self._empty(404)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc)
+
+    def do_POST(self):
+        try:
+            if self.path == "/elgato/identify":
+                call_light("post.elgato.identify", {})
+                self._empty(200)
+            else:
+                self._empty(404)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc)
+
+    # --- helpers ---------------------------------------------------------
+
+    def _accessory_info(self) -> dict:
+        info = call_light("get.elgato.accessory-info") or {}
+        # The MK.2 ships with an empty displayName; give HTTP clients something
+        # readable so the widget does not fall back to "127.0.0.1".
+        if not (info.get("displayName") or "").strip():
+            info["displayName"] = info.get("productName") or "Key Light Air MK.2"
+        return info
+
+    def _fail(self, exc: Exception) -> None:
+        # 503 rather than 500: to a light client this reads as "unreachable",
+        # exactly as a powered-off HTTP light would, which is what we want.
+        self._json(503, {"ok": False, "error": str(exc)})
+
+
+def main() -> int:
+    # Default to loopback :9123, the standard Elgato port. The nille widget
+    # drops the port from a host when it *writes* (set/firmware), sending the
+    # bare host which then defaults to 9123 — so a bridge on any other port
+    # reads fine but never turns the light on. Keep it on 9123.
+    listen = os.environ.get("OMARCHY_ELGATO_MK2_LISTEN", "127.0.0.1:9123")
+    host, _, port = listen.partition(":")
+    for name in ("client-chain.pem", "client.key"):
+        if not os.path.isfile(os.path.join(CERT_DIR, name)):
+            sys.stderr.write(
+                f"missing {name} in {CERT_DIR}; run the component install to mint it\n"
+            )
+            return 1
+    server = ThreadingHTTPServer((host or "127.0.0.1", int(port or 9123)), Handler)
+    server.daemon_threads = True
+    sys.stderr.write(f"elgato-mk2 bridge on http://{host}:{port} -> MK.2 :{LIGHT_PORT}\n")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

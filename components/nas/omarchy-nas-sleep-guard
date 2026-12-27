@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Keep the desktop awake while an NFS client has the games disk mounted, and
+# publish who is connected for the bar plugin. Run as root by
+# omarchy-nas-sleep-guard.service. --once checks a single time and exits
+# (the inhibitor goes with it), for tests and debugging.
+set -uo pipefail
+
+clients_dir=${OMARCHY_NAS_CLIENTS_DIR:-/proc/fs/nfsd/clients}
+status_file=${OMARCHY_NAS_STATUS:-/run/omarchy-nas/status.json}
+interval=${OMARCHY_NAS_GUARD_INTERVAL:-15}
+inhibit_cmd=${OMARCHY_NAS_INHIBIT:-systemd-inhibit}
+once=0
+[[ ${1:-} == --once ]] && once=1
+
+inhibitor=
+release() {
+  [[ -n $inhibitor ]] || return 0
+  kill "$inhibitor" 2>/dev/null
+  wait "$inhibitor" 2>/dev/null
+  inhibitor=
+}
+trap 'release; exit 0' TERM INT
+trap release EXIT
+
+# One "address<TAB>name" line per client holding a live lease. A client that
+# unmounted is gone; one that suspended turns "courtesy" or "expirable" once
+# its lease runs out (90 s), and stops counting.
+live_clients() {
+  local info status address name
+  for info in "$clients_dir"/*/info; do
+    [[ -r $info ]] || continue
+    status=$(sed -n 's/^status: *//p' "$info")
+    [[ -z $status || $status == confirmed ]] || continue
+    address=$(sed -n 's/^address: *"\{0,1\}\([^":]*\).*/\1/p' "$info")
+    name=$(sed -n 's/^name: *"\{0,1\}\([^"]*\)"\{0,1\}/\1/p' "$info")
+    printf '%s\t%s\n' "$address" "$name"
+  done
+}
+
+write_status() {
+  local clients=$1 blocked=$2
+  mkdir -p -- "$(dirname -- "$status_file")"
+  python3 - "$status_file" "$blocked" "$clients" <<'PY'
+import json, os, sys, time
+path, blocked, lines = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+clients = []
+for line in filter(None, lines.split("\n")):
+    address, _, name = line.partition("\t")
+    clients.append({"address": address, "name": name})
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump({"clients": clients, "sleep_blocked": blocked, "updated": int(time.time())}, f)
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+}
+
+check() {
+  local clients
+  clients=$(live_clients)
+  if [[ -n $clients && -z $inhibitor ]]; then
+    "$inhibit_cmd" --what=sleep --mode=block --who="Omarchy NAS" \
+      --why="The laptop has the games disk mounted" sleep infinity &
+    inhibitor=$!
+    echo "omarchy-nas-sleep-guard: blocking sleep: $(cut -f1 <<<"$clients" | paste -sd' ')"
+  elif [[ -z $clients && -n $inhibitor ]]; then
+    release
+    echo "omarchy-nas-sleep-guard: no client mounted; sleep allowed again"
+  fi
+  write_status "$clients" "$([[ -n $inhibitor ]] && echo 1 || echo 0)"
+}
+
+check
+((once)) && exit 0
+while sleep "$interval" & wait $!; do
+  check
+done

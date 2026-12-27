@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep the desktop awake while the laptop has the games disk mounted
+After=nfs-server.service
+BindsTo=nfs-server.service
+
+[Service]
+ExecStart=/usr/local/bin/omarchy-nas-sleep-guard
+RuntimeDirectory=omarchy-nas
+RuntimeDirectoryMode=0755
+Restart=on-failure
+
+[Install]
+WantedBy=nfs-server.service

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "erickwendel.stream-dock",
+  "name": "Stream Dock",
+  "version": "1.0.0",
+  "author": "erickwendel",
+  "description": "MiraBox Stream Dock in the bar: click to show or hide the app, right click for its menu",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Stream Dock",
+    "description": "Show or hide the Stream Dock app and see whether the dock is connected",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

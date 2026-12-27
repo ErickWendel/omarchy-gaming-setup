@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "erickwendel.prompter",
+  "name": "Prompter screen",
+  "version": "1.0.0",
+  "author": "erickwendel",
+  "description": "Turns the Elgato Prompter's screen off and on to save power",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Prompter screen",
+    "description": "Turn the Elgato Prompter's screen off and on",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

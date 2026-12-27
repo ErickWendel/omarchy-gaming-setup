@@ -1,0 +1,38 @@
+#!/bin/bash
+# Keep this machine's fixed games-share address on whichever link is in use:
+# a connected cable first, else Wi-Fi. NetworkManager runs it on every link
+# change (it is installed as a dispatcher script); it can also be run by hand.
+#
+# The share needs an address no router hands out: FS-Cache files everything it
+# keeps under the server's IP address, so when DHCP gives the desktop a new
+# one the whole cache is orphaned. A fixed pair of addresses also survives a
+# new router or network, and moves from cable to Wi-Fi under a live mount.
+set -uo pipefail
+
+conf=${OMARCHY_NAS_LINK_CONF:-/etc/omarchy-nas-link.conf}
+nmcli_cmd=${OMARCHY_NAS_NMCLI:-nmcli}
+ip_cmd=${OMARCHY_NAS_IP:-ip}
+arping_cmd=${OMARCHY_NAS_ARPING:-arping}
+
+case ${2:-up} in up | down | dhcp4-change | connectivity-change) ;; *) exit 0 ;; esac
+[[ -r $conf ]] || exit 0
+# shellcheck source=/dev/null
+source "$conf" # LINK_ADDR (this machine), LINK_BITS
+
+devices=$("$nmcli_cmd" -t -f DEVICE,TYPE,STATE device) || exit 1
+use=$(awk -F: '$2 == "ethernet" && $3 == "connected" {print $1; exit}' <<<"$devices")
+[[ -n $use ]] || use=$(awk -F: '$2 == "wifi" && $3 == "connected" {print $1; exit}' <<<"$devices")
+
+now=$("$ip_cmd" -o -4 addr show | awk -v a="$LINK_ADDR/$LINK_BITS" '$4 == a {print $2}')
+[[ $now == "$use" ]] && exit 0
+# With no link at all the address stays put, so mounts wait instead of failing.
+[[ -n $use ]] || exit 0
+
+for dev in $now; do
+  [[ $dev == "$use" ]] || "$ip_cmd" addr del "$LINK_ADDR/$LINK_BITS" dev "$dev"
+done
+"$ip_cmd" addr replace "$LINK_ADDR/$LINK_BITS" dev "$use" noprefixroute scope link || exit 1
+"$ip_cmd" route replace "$LINK_NET" dev "$use" src "$LINK_ADDR" scope link || exit 1
+# Tell the other machine at once; otherwise it waits for its ARP entry to expire.
+"$arping_cmd" -q -U -c 2 -I "$use" "$LINK_ADDR" >/dev/null 2>&1 &
+echo "omarchy-nas-link: $LINK_ADDR is on $use"

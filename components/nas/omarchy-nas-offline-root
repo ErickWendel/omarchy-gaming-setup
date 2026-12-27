@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""The root half of omarchy-nas-offline: mounts and cache space, nothing else.
+
+  travel-on   put the laptop's own copies where the desktop's share was
+  travel-off  put the share back
+  binds       at home, cover the shared folders listed by the user service
+  space       keep the FS-Cache from filling the SSD, and give space back
+
+Run by systemd units the user may start (a polkit rule), so everything read
+from the user's files is checked before it reaches mount().
+"""
+import ctypes
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+CONF = os.environ.get("OMARCHY_NAS_CONF", "/etc/omarchy-nas.conf")
+CACHE_DIR = os.environ.get("OMARCHY_NAS_CACHE_DIR", "/var/cache/fscache")
+FLAG = os.environ.get("OMARCHY_NAS_TRAVEL_FLAG", "/run/omarchy-nas/travel")
+APPS = "SteamLibrary/steamapps"
+GB = 1024 ** 3
+KEEP_FREE = 50 * GB
+BRUN = 0.10        # cachefilesd culls until this share of its disk is free
+MNT_FORCE, MNT_DETACH, UMOUNT_NOFOLLOW = 1, 2, 8
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def conf():
+    out = {}
+    with open(CONF) as f:
+        for line in f:
+            key, sep, value = line.strip().partition("=")
+            if sep and not key.startswith("#"):
+                out[key] = value.strip('"')
+    return out
+
+
+C = conf()
+ROOT = C.get("NAS_ROOT", "/wdblack_4TB")
+HOME = pwd.getpwnam(C["NAS_USER"]).pw_dir
+DATA = os.environ.get("OMARCHY_NAS_DATA", f"{HOME}/.local/share/omarchy-nas")
+STORE = f"{DATA}/offline"
+STATE = os.environ.get("OMARCHY_NAS_OFFLINE_STATE", f"{HOME}/.local/state/omarchy-nas/offline")
+SHARES = C.get("NAS_SHARES", "").split()
+
+
+def mounts():
+    """[(mount point, type)] in mount order; never touches the mounts."""
+    out = []
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            left, _, right = line.partition(" - ")
+            point = left.split()[4].encode().decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+            out.append((point, right.split()[0]))
+    return out
+
+
+def detach(path, force=False):
+    """umount2 itself: umount(8) may ask a dead server about the path first."""
+    if force and libc.umount2(os.fsencode(path), MNT_FORCE | UMOUNT_NOFOLLOW) == 0:
+        return
+    if libc.umount2(os.fsencode(path), MNT_DETACH | UMOUNT_NOFOLLOW):
+        err = ctypes.get_errno()
+        say(f"cannot unmount {path}: {os.strerror(err)}")
+
+
+def unit(path, suffix):
+    return subprocess.run(["systemd-escape", "--path", f"--suffix={suffix}", path],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def systemctl(*args):
+    subprocess.run(["systemctl", *args], check=False)
+
+
+def bind(src, dst):
+    """Bind src over dst, both reached without following a link."""
+    for path in (src, dst):
+        if os.path.realpath(path) != path or not os.path.isdir(path):
+            say(f"skipping {path}: not a plain folder")
+            return
+    # private: a mount inside dst must not show up inside src as well, where
+    # the user's service copies and deletes.
+    subprocess.run(["mount", "--bind", "--make-private", "--", src, dst], check=True)
+
+
+def reachable():
+    try:
+        addr = socket.getaddrinfo(C.get("NAS_SERVER", ""), 2049, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+        socket.create_connection(addr, timeout=3).close()
+        return True
+    except OSError:
+        return False
+
+
+def share_units():
+    out = subprocess.run(["systemctl", "show", "--value", "-p", "BoundBy", *[unit(f"{ROOT}/{s}", "mount") for s in SHARES]],
+                         capture_output=True, text=True, check=False).stdout
+    return sorted({w.strip('"').replace("\\\\", "\\") for w in out.split()})
+
+
+def travel_on():
+    if reachable():  # leaving on purpose: send the last saves first
+        systemctl("stop", "omarchy-nas-prefixes.service")
+    # To systemd the laptop's folder on the same path is the share again: what
+    # belongs to the share (nas.sh) checks this file, or it would mount the
+    # desktop anew, and hang once the desktop is gone.
+    os.makedirs(os.path.dirname(FLAG), exist_ok=True)
+    open(FLAG, "w").close()
+    bound = share_units()
+    systemctl("stop", "--no-block", *[unit(f"{ROOT}/{s}", "automount") for s in SHARES])
+    time.sleep(1)
+    nfs = [(p, t) for p, t in mounts() if t in ("nfs", "nfs4") and (p.startswith(f"{ROOT}/") or p.startswith("/run/omarchy-nas/"))]
+    for point, _ in reversed(nfs):  # the newest first; a share takes its binds along
+        detach(point, force=True)
+    for point, kind in reversed(mounts()):
+        if kind == "autofs" and point in [f"{ROOT}/{s}" for s in SHARES]:
+            detach(point)
+    # systemd unmounts what was bound to the share; let it finish before the
+    # laptop's folders take those paths, or it unmounts them instead.
+    if bound:
+        systemctl("stop", *bound)
+    for share in SHARES:
+        if any(p == f"{ROOT}/{share}" for p, _ in mounts()):
+            raise SystemExit(f"{ROOT}/{share} is still mounted")
+        if os.path.isdir(f"{STORE}/{share}"):
+            bind(f"{STORE}/{share}", f"{ROOT}/{share}")
+    for name in ("compatdata", "shadercache"):
+        if os.path.isdir(f"{DATA}/{name}"):
+            bind(f"{DATA}/{name}", f"{ROOT}/{APPS}/{name}")
+    tools = f"{DATA}/steam-tools"
+    for name in sorted(os.listdir(tools)) if os.path.isdir(tools) else []:
+        bind(f"{tools}/{name}", f"{ROOT}/{APPS}/common/{name}")
+
+
+def travel_off():
+    for share in SHARES:
+        while any(p == f"{ROOT}/{share}" and t not in ("nfs", "nfs4", "autofs") for p, t in mounts()):
+            before = len(mounts())
+            detach(f"{ROOT}/{share}")
+            if len(mounts()) == before:
+                raise SystemExit(f"{ROOT}/{share} could not be unmounted")
+    if os.path.exists(FLAG):
+        os.unlink(FLAG)
+    systemctl("start", *[unit(f"{ROOT}/{s}", "automount") for s in SHARES])
+    systemctl("start", unit(f"{ROOT}/SteamLibrary", "mount"))
+
+
+def wanted_binds():
+    try:
+        with open(f"{STATE}/binds") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return set()
+    return {n for n in lines if re.fullmatch(rf"(Games|Launchers|{APPS}/common)/[^/\0]+", n) and not n.endswith(("/.", "/.."))}
+
+
+def binds():
+    want = wanted_binds()
+    have = {p[len(ROOT) + 1:] for p, t in mounts() if t not in ("nfs", "nfs4", "autofs")
+            and re.fullmatch(rf"{re.escape(ROOT)}/(Games|Launchers|{APPS}/common)/[^/]+", p)}
+    # Travel mode leaves empty folders for the Steam runtimes in the store;
+    # their mounts here are nas.sh's.
+    ours = {h for h in have if os.path.isdir(f"{STORE}/{h}") and not os.path.isdir(f"{DATA}/steam-tools/{os.path.basename(h)}")}
+    for name in sorted(ours - want):
+        detach(f"{ROOT}/{name}")
+        say(f"{name}: from the desktop")
+    for name in sorted(want - have):
+        bind(f"{STORE}/{name}", f"{ROOT}/{name}")
+        say(f"{name}: from the laptop")
+
+
+def ballast_target(total, free, ballast, host_free, reserve):
+    """How large the ballast must be. The cache may use what the SSD has left
+    after KEEP_FREE and a running download; the ballast takes the rest of the
+    cache's disk away, and cachefilesd drops the oldest files to fit."""
+    used = total - free - ballast
+    allowed = max(0, used + host_free - KEEP_FREE - reserve)
+    return int(max(0, min(total * 0.97 - total * BRUN, total - total * BRUN - allowed)))
+
+
+def space():
+    if not os.path.ismount(CACHE_DIR):
+        return
+    path = f"{CACHE_DIR}/omarchy-nas-ballast"
+    try:
+        with open(f"{STATE}/reserve") as f:
+            text = f.read(32).strip()
+        reserve = int(text) if text.isdigit() else 0
+    except OSError:
+        reserve = 0
+
+    def look():
+        st = os.statvfs(CACHE_DIR)
+        size = os.stat(path).st_size if os.path.exists(path) else 0
+        return st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize, size, shutil.disk_usage("/var/cache").free
+    end = time.monotonic() + 900
+    while True:
+        # Blocks the cache freed go back to the SSD. Done before the ballast
+        # grows, so it lands on blocks that take no real space.
+        subprocess.run(["fstrim", CACHE_DIR], check=False)
+        total, free, ballast, host = look()
+        goal = ballast_target(total, free, ballast, host, reserve)
+        if goal <= ballast:
+            if ballast - goal > GB:
+                os.truncate(path, goal)
+            break
+        if goal - ballast < GB or time.monotonic() > end:
+            break
+        step = min(goal - ballast, max(0, int(free - total * 0.04)))
+        if step > 0:
+            done = subprocess.run(["fallocate", "-l", str(ballast + step), path], capture_output=True, text=True)
+            if done.returncode:
+                say(f"cannot reserve space in the cache: {done.stderr.strip()}")
+                break
+        time.sleep(10)  # cachefilesd is culling
+    total, free, ballast, host = look()
+    say(f"cache: {(total - free - ballast) // GB} GB used, {ballast // GB} GB held back; SSD: {host // GB} GB free")
+
+
+if __name__ == "__main__":
+    actions = {"travel-on": travel_on, "travel-off": travel_off, "binds": binds, "space": space}
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        sys.exit("usage: omarchy-nas-offline-root travel-on|travel-off|binds|space")
+    actions[sys.argv[1]]()

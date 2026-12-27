@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Starts BackstageHero from its source install (components/backstagehero).
+# It keeps settings, caches and its yt-dlp in $LOCALAPPDATA/BackstageHero
+# (a Windows variable; without it, ~/BackstageHero), so point that at
+# ~/.local/share.
+app_dir=${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-backstagehero
+export LOCALAPPDATA=${LOCALAPPDATA:-${XDG_DATA_HOME:-$HOME/.local/share}}
+# Its folder picker opens in the working directory: start in the song library.
+start=${OMARCHY_BACKSTAGEHERO_START:-/wdblack_4TB/Games}
+[[ -d $start ]] || start=$HOME
+cd -- "$start"
+# YARG and BackstageHero read video_start_time with opposite signs
+# (components/yarg/webm-videos.py). Hand BackstageHero its own offsets while it
+# runs and put them back in YARG's meaning afterwards. omarchy-yarg runs the
+# Linux build of YARG by default, which needs VP8 bg.webm copies of
+# BackstageHero's H.264 video.mp4, so they are written too; with
+# OMARCHY_YARG_PLATFORM=windows (plays the MP4 as is) only offsets are fixed.
+# OMARCHY_YARG_CONVERT_VIDEOS=0/1 overrides.
+convert=${OMARCHY_YARG_CONVERT_VIDEOS:-$([[ ${OMARCHY_YARG_PLATFORM:-linux} == linux ]] && echo 1 || echo 0)}
+videos=$(command -v omarchy-yarg-videos || true)
+[[ -n $videos ]] && "$videos" --offsets backstagehero || true
+status=0
+"$app_dir/venv/bin/python" "$app_dir/src/gui.py" "$@" || status=$?
+if [[ -n $videos ]]; then
+  systemd-run --user --collect --quiet --unit=omarchy-yarg-videos \
+    --description="YARG song videos: offsets and VP8 copies" \
+    "$videos" $([[ $convert == 1 ]] || echo --no-video) ||
+    echo "omarchy-backstagehero: omarchy-yarg-videos already running or failed to start" >&2
+fi
+exit "$status"

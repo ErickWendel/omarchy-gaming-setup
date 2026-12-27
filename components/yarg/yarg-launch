@@ -1,0 +1,410 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Starts YARG (installed by the YARC launcher) for whichever account runs it,
+# with the shared song library and the owner's settings.
+#
+# YARG keeps everything in ~/.config/unity3d/YARC/YARG/<release|nightly>, per
+# user. The owner of this launcher (whose home it is installed in) shares
+# settings, profiles and bindings through the games disk with their other
+# machines, newest file wins: each start takes the shared files that are newer
+# than its own, and each start and exit publishes its own that are newer than
+# the shared ones. The desktop and the laptop (which reads the games disk over
+# the NAS) are both the owner, so a change made on either reaches the other.
+# The Steam guest, which sees nothing of the owner's home, takes them at each
+# start and never publishes. Scores, replays and the song cache stay per
+# machine and user.
+
+yarc_dir=${OMARCHY_YARG_DIR:-/wdblack_4TB/Games/YARC}
+# The song library (the same folders as game-playlists.py's LIBRARY). Each
+# one that exists is added to YARG's settings at every start; a missing one
+# is skipped. OMARCHY_YARG_SONGS replaces the list (colon-separated).
+games_dir=$(dirname -- "$yarc_dir")
+if [[ -n ${OMARCHY_YARG_SONGS:-} ]]; then
+  IFS=: read -r -a song_dirs <<<"$OMARCHY_YARG_SONGS"
+else
+  song_dirs=("$yarc_dir/Songs-UltimateREpack" "$games_dir/CloneHero-Drive/Songs"
+             "$games_dir/CloneHero-Drive/[CHORUS]" "$games_dir/CloneHero-Drive/[VOCAL ONLY]")
+fi
+shared_settings=${OMARCHY_YARG_SHARED_SETTINGS:-$yarc_dir/omarchy-shared-settings}
+unity_dir=${XDG_CONFIG_HOME:-$HOME/.config}/unity3d/YARC/YARG
+# Which YARC install to start: nightly (career mode; builds tagged bNNNN) or
+# stable (vX.Y.Z). Falls back to the newest install of any kind.
+channel=${OMARCHY_YARG_CHANNEL:-nightly}
+shared_items=(settings.json profiles custom)
+# Which build: linux (the YARC launcher's install; the default since
+# 2026-11-21, the only one that sees PS3 Guitar Hero drums and guitars) or
+# windows (the Windows zip under GE-Proton; plays H.264 song videos and
+# recognises the CRKD guitar, but can't read PS3 instruments: no GameInput
+# under Wine).
+platform=${OMARCHY_YARG_PLATFORM:-linux}
+win_dir=${OMARCHY_YARG_WINDOWS_DIR:-$yarc_dir/omarchy-windows}
+steam_root=${STEAM_ROOT:-$HOME/.local/share/Steam}
+proton=${OMARCHY_YARG_PROTON:-$steam_root/compatibilitytools.d/GE-Proton11-1/proton}
+prefix=${OMARCHY_YARG_PREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-yarg/proton}
+win_unity_dir=$prefix/pfx/drive_c/users/steamuser/AppData/LocalLow/YARC/YARG
+# OMARCHY_YARG_OWNER: test hook.
+launcher_owner=${OMARCHY_YARG_OWNER:-$(stat -c %U -- "${BASH_SOURCE[0]}" 2>/dev/null || true)}
+
+resolve_yarg() {
+  if [[ -n ${YARG_BIN:-} ]]; then
+    [[ -x $YARG_BIN ]] && printf '%s\n' "$YARG_BIN"
+    return
+  fi
+  # YARC installs: "YARG Installs/<id>/installation/YARG", the release tag in
+  # "<id>/tag.txt". The newest of the chosen channel, else the newest of all.
+  # Windows builds (install-windows.sh): "omarchy-windows/<tag>/YARG.exe".
+  local bin tag pattern any='' pick='' best=-1 any_best=-1 t bins
+  case $channel in
+    stable) pattern='^v[0-9]' ;;
+    *) pattern='^b[0-9]' ;;
+  esac
+  if [[ $platform == windows ]]; then
+    bins=("$win_dir"/*/YARG.exe)
+  else
+    bins=("$yarc_dir/YARG Installs"/*/installation/YARG)
+  fi
+  for bin in "${bins[@]}"; do
+    [[ -f $bin ]] || continue
+    [[ $platform == windows || -x $bin ]] || continue
+    t=$(stat -c %Y -- "$bin")
+    tag=$(head -c 64 -- "$(tag_file "$bin")" 2>/dev/null || true)
+    ((t > any_best)) && { any_best=$t; any=$bin; }
+    [[ $tag =~ $pattern ]] && ((t > best)) && { best=$t; pick=$bin; }
+  done
+  pick=${pick:-$any}
+  [[ -n $pick ]] && printf '%s\n' "$pick"
+}
+
+tag_file() { # yarg binary
+  case $1 in
+    */YARG.exe) printf '%s\n' "${1%/YARG.exe}/tag.txt" ;;
+    *) printf '%s\n' "${1%/installation/YARG}/tag.txt" ;;
+  esac
+}
+
+# Nightly and stable keep separate settings folders; the Windows build keeps
+# them inside the Wine prefix.
+channel_dir() { # yarg binary
+  local tag
+  tag=$(head -c 64 -- "$(tag_file "$1")" 2>/dev/null || true)
+  [[ $tag =~ ^b[0-9] ]] && echo nightly || echo release
+}
+config_for() { # yarg binary
+  if [[ $1 == */YARG.exe ]]; then
+    printf '%s\n' "$win_unity_dir/$(channel_dir "$1")"
+  else
+    printf '%s\n' "$unity_dir/$(channel_dir "$1")"
+  fi
+}
+
+# Z:\ is the whole Linux filesystem in Wine.
+winpath() { printf 'Z:%s\n' "${1//\//\\}"; }
+
+# Copies only; never deletes, so a wrong path cannot cost anything.
+copy_settings() { # from to [rsync options]
+  local item from=$1 to=$2
+  shift 2
+  mkdir -p -- "$to" || return 1
+  for item in "${shared_items[@]}"; do
+    [[ -e $from/$item ]] || continue
+    rsync -rt --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$@" -- "$from/$item" "$to/" || return 1
+  done
+}
+
+is_owner() { [[ $(id -un) == "$launcher_owner" ]]; }
+
+# The owner copies with --update both ways: only files newer than the other
+# side's, so the machine that changed a file last wins and an older copy
+# never overwrites it. The shared copy is the Linux build's (song folders as
+# Linux paths); the Windows build keeps its own in its Wine prefix (Z:\
+# paths), so it neither takes nor publishes.
+publish_settings() {
+  is_owner && [[ $platform == linux && -d $yarc_dir ]] || return 0
+  copy_settings "$config_dir" "$shared_settings" --update ||
+    echo "omarchy-yarg: could not share settings in $shared_settings" >&2
+}
+
+take_shared_settings() {
+  [[ -n $launcher_owner && -f $shared_settings/settings.json ]] || return 0
+  if is_owner; then
+    [[ $platform == linux ]] || return 0
+    copy_settings "$shared_settings" "$config_dir" --update
+  else
+    copy_settings "$shared_settings" "$config_dir"
+  fi || echo "omarchy-yarg: could not copy shared settings from $shared_settings" >&2
+}
+
+# The song library is listed even before anyone opened YARG's settings.
+# Folders already listed keep their place; YARG's own additions stay.
+ensure_song_folder() {
+  local dir folders=()
+  for dir in "${song_dirs[@]}"; do
+    [[ -d $dir ]] || continue
+    if [[ $platform == windows ]]; then folders+=("$(winpath "$dir")"); else folders+=("$dir"); fi
+  done
+  ((${#folders[@]})) || return 0
+  mkdir -p -- "$config_dir"
+  python3 -I - "$config_dir/settings.json" "${folders[@]}" <<'EOF' ||
+import json, os, sys
+path, songs = sys.argv[1], sys.argv[2:]
+try:
+    with open(path) as f:
+        data = json.load(f)
+except FileNotFoundError:
+    data = {}
+folders = data.setdefault("SongFolders", [])
+missing = [s for s in songs if s not in folders]
+if missing:
+    folders.extend(missing)
+    tmp = path + ".omarchy-tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+EOF
+    echo "omarchy-yarg: could not add the song folders to $config_dir/settings.json" >&2
+}
+
+if [[ ${1:-} == --print-yarg ]]; then
+  resolve_yarg
+  exit
+fi
+
+yarg=$(resolve_yarg) || true
+if [[ -z $yarg ]]; then
+  if [[ $platform == windows ]]; then
+    echo "omarchy-yarg: no Windows YARG under $win_dir (components/yarg/install-windows.sh), or OMARCHY_YARG_PLATFORM=linux" >&2
+  else
+    echo "omarchy-yarg: no YARG install under $yarc_dir/YARG Installs (install it with the YARC launcher, or set YARG_BIN)" >&2
+  fi
+  exit 1
+fi
+
+# Window backend. Unity picks X11 (XWayland) by default, and XWayland reports
+# the HDMI monitor as the primary display: fullscreen on the ultrawide, YARG
+# then maps the mouse against the wrong monitor and many menu buttons only
+# respond after the window moves between monitors. The native Wayland backend
+# (built into this Unity player) sees the real outputs. Vulkan on Wayland dies
+# at start with the NVIDIA driver ("Surface already has a fifo"), so Wayland
+# runs with OpenGL. OMARCHY_YARG_BACKEND=x11 goes back to XWayland; -force-x11
+# / -force-wayland on the command line win.
+#
+# On Wayland YARG opens on the display Unity saved (UnitySelectMonitor), not
+# on the focused one, so pass -monitor for OMARCHY_YARG_MONITOR (a Hyprland
+# output name such as DP-1); by default the largest monitor. Unity lists the
+# outputs in Hyprland's id order and -monitor counts from 1.
+pick_monitor() { # [wine]: Wine's numbering, printed as "index width height"
+  command -v hyprctl >/dev/null && command -v jq >/dev/null || return 0
+  hyprctl -j monitors 2>/dev/null | jq -r --arg name "${OMARCHY_YARG_MONITOR:-}" --arg want "${1:-}" '
+    ((if $want == "wine" then sort_by(.x, .y) else sort_by(.id) end) | to_entries) as $all
+    | (if $name != "" then [$all[] | select(.value.name == $name)]
+       else [$all | max_by(.value.width * .value.height)] end)
+    | first | select(. != null)
+    | if $want == "wine" then "\(.key + 1) \(.value.width) \(.value.height)" else .key + 1 end' 2>/dev/null || true
+}
+
+backend_args=()
+[[ $platform == windows ]] && OMARCHY_YARG_BACKEND=none
+case ${OMARCHY_YARG_BACKEND:-auto} in
+  none) ;;
+  wayland) backend_args=(-force-wayland -force-glcore) ;;
+  x11) ;;
+  *) [[ -n ${WAYLAND_DISPLAY:-} ]] && backend_args=(-force-wayland -force-glcore) ;;
+esac
+# YARG looks for YARC downloads (Venues/, Setlists/ such as the official
+# setlist) only under -download-location, which the YARC launcher passes; the
+# folder it would use otherwise is empty.
+location_args=()
+if [[ -d $yarc_dir ]]; then
+  location_args=(-download-location "$yarc_dir")
+  [[ $platform == windows ]] && location_args=(-download-location "$(winpath "$yarc_dir")")
+fi
+user_monitor=0
+for arg in "$@"; do
+  case $arg in
+    -force-x11|-force-wayland) backend_args=() ;;
+    -monitor) user_monitor=1 ;;
+    -download-location) location_args=() ;;
+  esac
+done
+if ((${#backend_args[@]} && !user_monitor)); then
+  monitor=$(pick_monitor)
+  [[ $monitor =~ ^[0-9]+$ ]] && backend_args+=(-monitor "$monitor")
+fi
+
+config_dir=${OMARCHY_YARG_CONFIG:-$(config_for "$yarg")}
+
+# First nightly start for the owner: begin from the stable settings (song
+# folders, players and bindings, presets).
+if [[ -z ${OMARCHY_YARG_CONFIG:-} && $config_dir == "$unity_dir/nightly" &&
+      ! -f $config_dir/settings.json && -f $unity_dir/release/settings.json &&
+      $(id -un) == "$launcher_owner" ]]; then
+  copy_settings "$unity_dir/release" "$config_dir" ||
+    echo "omarchy-yarg: could not copy stable settings to $config_dir" >&2
+fi
+
+# First start of the Windows build for the owner: begin from the Linux
+# settings of the same channel (song folders as Z:\ paths, players and
+# bindings, presets). Items already there are kept, so bindings made in the
+# Windows build stay.
+seed_windows_config() {
+  local from item
+  from=$unity_dir/$(basename -- "$config_dir")
+  [[ -f $from/settings.json ]] || from=$unity_dir/release
+  [[ -f $from/settings.json ]] || return 0
+  mkdir -p -- "$config_dir" || return 1
+  for item in "${shared_items[@]}"; do
+    [[ -e $from/$item && ! -e $config_dir/$item ]] || continue
+    cp -a -- "$from/$item" "$config_dir/" || return 1
+  done
+  python3 -I -c '
+import json, os, sys
+path = sys.argv[1]
+data = json.load(open(path))
+folders = [("Z:" + f.replace("/", "\\")) if f.startswith("/") else f
+           for f in data.get("SongFolders", [])]
+data["SongFolders"] = list(dict.fromkeys(folders))
+json.dump(data, open(path + ".omarchy-tmp", "w"), indent=2)
+os.replace(path + ".omarchy-tmp", path)
+' "$config_dir/settings.json"
+}
+if [[ $platform == windows && -z ${OMARCHY_YARG_CONFIG:-} && ! -f $config_dir/settings.json &&
+      $(id -un) == "$launcher_owner" ]]; then
+  seed_windows_config || echo "omarchy-yarg: could not copy Linux settings to $config_dir" >&2
+fi
+
+take_shared_settings
+ensure_song_folder
+publish_settings
+
+# On the laptop the songs are on the desktop's games share, and YARG checks
+# its song cache one file at a time: a round trip each over Wi-Fi (~7 ms). A
+# rescan of the ~510k files and folders took 8 minutes once the kernel had
+# dropped their metadata. omarchy-nas-prewarm (components/nas, installed on
+# the laptop only) loads it 64 requests at a time beside YARG's start, about
+# 60 s cold and seconds when cached, and YARG's checks then answer locally:
+# that rescan finished 22 s after a prewarm began (2026-12-22). It runs from
+# here, not from the prewarm service, because the kernel keeps permission
+# answers per login: started by this launcher, YARG can use them.
+prewarm_songs() {
+  local prewarm=${OMARCHY_YARG_PREWARM:-omarchy-nas-prewarm} folders=()
+  command -v "$prewarm" >/dev/null 2>&1 && [[ -f $config_dir/settings.json ]] || return 0
+  mapfile -t folders < <(python3 -I - "$config_dir/settings.json" 2>/dev/null <<'EOF'
+import json, os, sys
+for f in json.load(open(sys.argv[1])).get("SongFolders", []):
+    if f[:2].upper() == "Z:":  # the Windows build's view of the same folders
+        f = f[2:].replace("\\", "/")
+    if f.startswith("/") and os.path.isdir(f):
+        print(f)
+EOF
+  )
+  ((${#folders[@]})) || return 0
+  "$prewarm" "${folders[@]}" >/dev/null 2>&1 &
+}
+prewarm_songs
+
+# Song videos. YARG plays them through libVLC 4 when its libVLCUnityPlugin.so
+# finds libvlc.so.12, else through Unity's VideoPlayer, which on Linux decodes
+# VP8 WebM only (components/yarg/webm-videos.py makes bg.webm copies). A
+# private VLC 4 can be installed (install-vlc4.sh), but on this NVIDIA setup
+# the plugin decodes and then shows black on every path tried (Wayland EGL on
+# the NVIDIA and Intel GBM nodes, X11 GLX, X11 Vulkan; 2026-11-20), and once
+# VLC loads YARG uses it for every video. So it is opt-in:
+# OMARCHY_YARG_VLC_ENABLE=1. YARG points VLC_PLUGIN_PATH at
+# YARG_Data/Plugins/vlc/plugins; the link there is made when enabled and
+# removed when not (Unity loads everything under Plugins/).
+vlc_dir=${OMARCHY_YARG_VLC:-${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-yarg/vlc4}
+plugin_link="$(dirname -- "$yarg")/YARG_Data/Plugins/vlc"
+if [[ ${OMARCHY_YARG_VLC_ENABLE:-0} == 1 && -f $vlc_dir/libvlc.so.12 && -d $vlc_dir/vlc/plugins ]]; then
+  if [[ -d ${plugin_link%/vlc} && ( -L $plugin_link || ! -e $plugin_link ) ]]; then
+    ln -sfn -- "$vlc_dir/vlc" "$plugin_link" ||
+      echo "omarchy-yarg: could not link $plugin_link to $vlc_dir/vlc" >&2
+  fi
+  export LD_LIBRARY_PATH="$vlc_dir:$vlc_dir/vlc${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  [[ -n ${OMARCHY_YARG_VLC_DRM_DEVICE:-} ]] && export VLC_UNITY_DRM_DEVICE="$OMARCHY_YARG_VLC_DRM_DEVICE"
+elif [[ -L $plugin_link && $(readlink -- "$plugin_link") == "$vlc_dir/vlc" ]]; then
+  rm -f -- "$plugin_link"
+fi
+
+# Steam's overlay is in LD_PRELOAD and reaches every program YARG starts. The
+# "Open ... folder" buttons run xdg-open, which runs /usr/bin/file; file's
+# seccomp sandbox kills it when the overlay calls getuid at exit, so xdg-open
+# fails and nothing opens. An xdg-open first on PATH drops the preload.
+open_shim_dir() {
+  local real dir
+  real=$(command -v xdg-open) || return 0
+  dir=${XDG_RUNTIME_DIR:-/tmp}/omarchy-yarg-bin
+  mkdir -p -- "$dir" || return 0
+  printf '#!/bin/sh\nunset LD_PRELOAD\nexec %q "$@"\n' "$real" >"$dir/xdg-open" &&
+    chmod 755 "$dir/xdg-open" && printf '%s\n' "$dir"
+}
+if shim=$(open_shim_dir) && [[ -n $shim ]]; then
+  export PATH="$shim:$PATH"
+fi
+
+# GPU. On the laptop the Radeon 610M drives the screen and the RTX 5080 sits
+# beside it. YARG's OpenGL goes through EGL, which picks the GPU driving the
+# screen: the Radeon. NVIDIA's render offload puts YARG on the NVIDIA GPU
+# instead (Player.log: "Renderer: NVIDIA GeForce RTX 5080 Laptop GPU",
+# 2026-12-22). Only when another GPU drives a connected screen: the desktop's
+# monitors are on its RTX 5070 (its Intel iGPU drives none), and YARG already
+# renders there. OMARCHY_YARG_GPU=nvidia forces the offload, =default never.
+screen_on_another_gpu() {
+  local card nvidia=0 other_screen=0 out
+  for card in "${OMARCHY_YARG_DRM:-/sys/class/drm}"/card*; do
+    [[ $card =~ /card[0-9]+$ && -r $card/device/vendor ]] || continue
+    if [[ $(<"$card/device/vendor") == 0x10de ]]; then
+      nvidia=1
+    else
+      for out in "$card"-*/status; do
+        [[ -r $out && $(<"$out") == connected ]] && other_screen=1
+      done
+    fi
+  done
+  ((nvidia && other_screen))
+}
+case ${OMARCHY_YARG_GPU:-auto} in
+  nvidia) offload=1 ;;
+  auto) screen_on_another_gpu && offload=1 || offload=0 ;;
+  *) offload=0 ;;
+esac
+if ((offload)); then
+  export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only
+  export __EGL_VENDOR_LIBRARY_FILENAMES=${OMARCHY_YARG_NVIDIA_EGL:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}
+fi
+
+status=0
+if [[ $platform == windows ]]; then
+  # The Windows build under GE-Proton, in a prefix of its own per account.
+  # Under XWayland it has the same menu-click problem as above, so it runs on
+  # Wine's Wayland driver (OMARCHY_YARG_WAYLAND=0 goes back).
+  #
+  # Unity keeps the monitor and resolution it last used (registry
+  # Screenmanager / UnitySelectMonitor) and does not follow a move to another
+  # monitor, so a size saved on the HDMI screen left a 1920x1080 window on the
+  # ultrawide. Pass the chosen monitor (largest, or OMARCHY_YARG_MONITOR) with
+  # its size, fullscreen. Wine numbers outputs by position (left to right),
+  # not by Hyprland id. -monitor or -screen-* on the command line win.
+  screen_args=()
+  if [[ $user_monitor == 0 && " $* " != *" -screen-width "* ]] && read -r idx w h < <(pick_monitor wine) &&
+     [[ $idx =~ ^[0-9]+$ ]]; then
+    screen_args=(-monitor "$idx" -screen-width "$w" -screen-height "$h" -screen-fullscreen 1)
+  fi
+  if [[ ! -x $proton ]]; then
+    echo "omarchy-yarg: no Proton at $proton (set OMARCHY_YARG_PROTON)" >&2
+    exit 1
+  fi
+  mkdir -p -- "$prefix"
+  export STEAM_COMPAT_DATA_PATH=$prefix
+  export STEAM_COMPAT_CLIENT_INSTALL_PATH=${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$steam_root}
+  export SteamAppId=${SteamAppId:-0} SteamGameId=${SteamGameId:-0}
+  if [[ -n ${WAYLAND_DISPLAY:-} && ${OMARCHY_YARG_WAYLAND:-1} == 1 ]]; then
+    export PROTON_ENABLE_WAYLAND=1
+  fi
+  (cd -- "$(dirname -- "$yarg")" && "$proton" run ./YARG.exe ${screen_args[@]+"${screen_args[@]}"} ${location_args[@]+"${location_args[@]}"} "$@") || status=$?
+  publish_settings
+  exit "$status"
+fi
+(cd -- "$(dirname -- "$yarg")" && "$yarg" ${backend_args[@]+"${backend_args[@]}"} ${location_args[@]+"${location_args[@]}"} "$@") || status=$?
+publish_settings
+exit "$status"

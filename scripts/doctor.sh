@@ -8,6 +8,8 @@ config_file="$repo_dir/config/machine.env"
 [[ -f "$config_file" ]] || config_file="$repo_dir/config/machine.example.env"
 # shellcheck source=../config/machine.example.env
 set -a; source "$config_file"; set +a
+# shellcheck source=lib/machine.sh
+source "$repo_dir/scripts/lib/machine.sh"
 
 failed=()
 ok() { printf 'OK   %s\n' "$*"; }
@@ -17,6 +19,7 @@ warn() { printf 'WARN %s\n' "$*"; }
 component() {
   local name=$1; shift
   printf '\n== %s\n' "$name"
+  if ! module_enabled "$name"; then printf 'INFO skipped on this machine (config/machine.json)\n'; return 0; fi
   if "$@"; then ok "$name checks passed"; else warn "$name needs attention"; failed+=("$name"); fi
 }
 
@@ -28,15 +31,21 @@ hyprland_check() {
   else
     warn "Hyprland: game window rules missing or outdated: $hypr/gaming.lua"; status=1
   fi
+  if cmp -s "$repo_dir/components/hypr/displays.lua" "$hypr/displays.lua" &&
+     grep -Fxq 'require("hypr.displays")' "$hypr/hyprland.lua" 2>/dev/null; then
+    ok "Hyprland: monitor layout installed (DisplayPort monitor first)"
+  else
+    warn "Hyprland: monitor layout missing or outdated: $hypr/displays.lua"; status=1
+  fi
   if [[ -x $wrapper ]] && cmp -s "$repo_dir/components/steam/match-resolution" "$wrapper"; then
     ok "Steam: resolution wrapper installed ($wrapper)"
   else
     warn "Steam: resolution wrapper missing or outdated: $wrapper"; status=1
   fi
-  if [[ -f $HOME/.config/autostart/steam.desktop ]]; then
-    ok "Steam: starts at login"
+  if "$repo_dir/components/steam/repair-proton-owner" --check; then
+    ok "Steam: every Proton build belongs to this account"
   else
-    warn "Steam: enable Settings > Interface > Run Steam when my computer starts"; status=1
+    warn "Steam: games on these Protons will not start; run components/steam/repair-proton-owner"; status=1
   fi
   return "$status"
 }
@@ -51,7 +60,7 @@ desktop_entries_check() {
   ((invalid == 0))
 }
 
-printf 'Configuration: %s\n' "$config_file"
+printf 'Configuration: %s (%s, role %s)\n' "$config_file" "$machine_json" "$(machine_role)"
 command -v omarchy >/dev/null 2>&1 && ok "Omarchy command is available" || { warn "Omarchy command is missing"; failed+=(Omarchy); }
 
 component Packages "$repo_dir/scripts/packages.sh" check
@@ -60,16 +69,29 @@ component Delta "$repo_dir/scripts/delta.sh" check
 component "G29 wheel" "$repo_dir/components/g29/g29.sh" check
 component "G923 wheel" "$repo_dir/components/g923/g923.sh" check
 component Handbrake "$repo_dir/components/handbrake/handbrake.sh" check
+component Keyboard "$repo_dir/components/keyboard/keyboard.sh" check
+component "Keyboard wake" "$repo_dir/components/keyboard-wake/keyboard-wake.sh" check
+component "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" check
+component "Games disk sharing" "$repo_dir/components/nas/nas.sh" check
+component "Elgato Prompter" "$repo_dir/components/prompter/prompter.sh" check
 component "Hyprland and Steam" hyprland_check
+component "Login apps" "$repo_dir/components/login-apps/login-apps.sh" check
 component "Emulator menu entries" "$repo_dir/components/emulators/emulators.sh" check
+component "Session restore" "$repo_dir/components/last-session/last-session.sh" check
+component "Stream Dock" "$repo_dir/components/stream-dock/stream-dock.sh" check
+component "Elgato Key Lights" "$repo_dir/components/elgato-mk2/elgato-mk2.sh" check
+component "LG air conditioner" "$repo_dir/components/thinq-ac/thinq-ac.sh" check
 component "Steam helper" "$repo_dir/components/steam/helper.sh" check
+component "Steam guest account" "$repo_dir/components/steam-guest/steam-guest.sh" check
 component PCSX2 "$repo_dir/components/pcsx2/check.sh"
 component "Assetto Corsa" "$repo_dir/components/assetto-corsa/assetto-corsa.sh" check
 component "Forza Horizon 5" "$repo_dir/components/forza-horizon-5/forza-horizon-5.sh" check
 component "NFS Underground 2" "$repo_dir/components/nfsu2/nfsu2.sh" check
 component "NFS Most Wanted" "$repo_dir/components/nfsmw/nfsmw.sh" check
 component "F1 2020" "$repo_dir/components/f1-2020/f1-2020.sh" check
+component "GTA VI" "$repo_dir/components/gta6/gta6.sh" check
 component "PCSX2 with DLSS 5" "$repo_dir/components/pcsx2-dlss5/pcsx2-dlss5.sh" check
+component YARG "$repo_dir/components/yarg/install.sh" check
 component Storage "$repo_dir/scripts/storage.sh" check
 component "Desktop entries" desktop_entries_check
 

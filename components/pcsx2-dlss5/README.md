@@ -26,16 +26,17 @@ tested and changes nothing if one is missing or different.
 
 | Input | Default location | Override |
 | --- | --- | --- |
-| [PCSX2 v2.8.1](https://github.com/PCSX2/pcsx2/releases/tag/v2.8.1) `pcsx2-v2.8.1-windows-x64-Qt.7z` | `~/Downloads/pcsx2-windows/` | `PCSX2_DLSS5_DOWNLOADS` |
-| Microsoft `d3dcompiler_47.dll` (64-bit; the one winetricks fetches from [mozilla/fxc2](https://github.com/mozilla/fxc2/tree/master/dll)) | `~/Downloads/pcsx2-windows/` | |
-| [iMMERSE](https://github.com/martymcmodding/iMMERSE): `Shaders/MartysMods_LAUNCHPAD.fx`, `Shaders/MartysMods/`, `Textures/` (a sparse `git clone` is enough) | `~/Downloads/pcsx2-windows/iMMERSE` | `PCSX2_DLSS5_IMMERSE` |
-| DLSSNR Linux v0.10.0 `dlssnr-linux.addon64` and `nvngx.dll_nrfwd.dll` | `~/Downloads/dlssnr-linux/` | `PCSX2_DLSS5_DLSSNR_DIR` |
+| [PCSX2 v2.8.1](https://github.com/PCSX2/pcsx2/releases/tag/v2.8.1) `pcsx2-v2.8.1-windows-x64-Qt.7z` | `$GAMES_SETUP_DIR/pcsx2-windows/` | `PCSX2_DLSS5_DOWNLOADS` |
+| Microsoft `d3dcompiler_47.dll` (64-bit; the one winetricks fetches from [mozilla/fxc2](https://github.com/mozilla/fxc2/tree/master/dll)) | `$GAMES_SETUP_DIR/pcsx2-windows/` | |
+| [iMMERSE](https://github.com/martymcmodding/iMMERSE): `Shaders/MartysMods_LAUNCHPAD.fx`, `Shaders/MartysMods/`, `Textures/` (a sparse `git clone` is enough) | `$GAMES_SETUP_DIR/pcsx2-windows/iMMERSE` | `PCSX2_DLSS5_IMMERSE` |
+| DLSSNR Linux v0.10.0 `dlssnr-linux.addon64` and `nvngx.dll_nrfwd.dll` | `$GAMES_SETUP_DIR/dlssnr-linux/` | `PCSX2_DLSS5_DLSSNR_DIR` |
 | ReShade 6.8 add-on build `dxgi.dll` and the DLSS 5 model `nvngx_dlssnr.dll` 310.8.0 | the Pinnacle of View pack's `host64/` (see [`components/nfsu2`](../nfsu2)) | `PCSX2_DLSS5_PINNACLE_HOST` |
 | Microsoft `ucrtbase.dll` | the Assetto Corsa prefix (`compatdata/244210`, vcrun2019) | `PCSX2_DLSS5_UCRTBASE` |
 | `icuuc.dll` | Proton's own `icu.dll` | `PCSX2_DLSS5_PROTON` |
 
-BIOS and games are read from `GExtended` (`GEXTENDED_MOUNT` in
-`config/machine.env`). PCSX2 runs portable from `~/Games/PCSX2-Windows`
+BIOS and games are read from the games disk's `Emulation` folder
+(`GAMES_DISK_MOUNT` in `config/machine.env`). PCSX2 runs portable from
+`/wdblack_4TB/Games/PCSX2-Windows`
 (`PCSX2_DLSS5_DIR`), with its prefix in
 `~/.local/share/omarchy-gaming-setup/prefixes/pcsx2-windows` (`PCSX2_DLSS5_PREFIX`).
 
@@ -74,7 +75,7 @@ Input and the PS button helper, so the launcher does it in Hyprland:
 `AspectRatio = Stretch` keeps the picture filling the swapchain so depth and
 colour line up pixel for pixel; it is about 7% wider than true 4:3.
 
-Games with another native size go in `~/Games/PCSX2-Windows/depth-sizes.conf`
+Games with another native size go in `/wdblack_4TB/Games/PCSX2-Windows/depth-sizes.conf`
 (`<ROM glob> <width>x<height>`). Read the size from ReShade (Home) → Add-ons →
 Generic Depth and divide by 3. PAL games (640x512) are 1536 pixels tall at 3x
 and do not fit a 1440-pixel monitor; they need a lower internal resolution.

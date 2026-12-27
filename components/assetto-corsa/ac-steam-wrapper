@@ -12,7 +12,7 @@
 proton=
 for arg in "$@"; do [[ $arg == */proton ]] && proton=$arg; done
 wineserver=${proton%/proton}/files/bin/wineserver
-prefix=${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/Steam/steamapps/compatdata/244210}/pfx
+prefix=${STEAM_COMPAT_DATA_PATH:-/wdblack_4TB/SteamLibrary/steamapps/compatdata/244210}/pfx
 poll_seconds=${AC_POLL_SECONDS:-2}
 # Polls with no game process before the prefix is killed, so Content Manager
 # handing over to acs.exe (or restarting after an update) is not taken as exit.

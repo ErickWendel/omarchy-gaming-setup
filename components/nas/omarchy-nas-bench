@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Laptop side: measure what the games share costs, so mount and cache
+# changes are judged by numbers instead of feel.
+#
+#   omarchy-nas-bench watch [seconds]      network MB/s, FS-Cache reads and
+#                                          NFS requests while a game loads
+#   omarchy-nas-bench replay <dir> [--files N] [--bytes B] [--cold]
+#                                          open, read B bytes (default 64 KB,
+#                                          0 = open and close only) and close
+#                                          N files of <dir> one at a time, the
+#                                          way a game's loader does
+#   omarchy-nas-bench launch <game id> [seconds] [--cold] [--shots DIR]
+#                                          start a game through Steam
+#                                          (steam://rungameid) and watch it,
+#                                          with a screenshot every 5 s in DIR
+#                                          to see when the title screen shows
+#   omarchy-nas-bench ops                  NFS request counters so far
+#
+# --cold drops the page, dentry and inode caches first (sudo), which is what
+# the first launch after a boot sees. Without it, replay shows a second
+# launch in the same session.
+#
+# Every report ends with the NFS requests made during the run, their count
+# and summed round trip: on Wi-Fi each is ~4 ms, so tens of thousands of
+# LOOKUP/ACCESS/CLOSE add minutes to a launch even with the data cached.
+set -uo pipefail
+
+stats=${OMARCHY_NAS_MOUNTSTATS:-/proc/self/mountstats}
+fscache=${OMARCHY_NAS_FSCACHE_STATS:-/proc/fs/fscache/stats}
+
+die() { echo "omarchy-nas-bench: $*" >&2; exit 1; }
+
+# One line per NFS operation: name, count, summed round trip (ms), over the
+# share mounts (not the private compatdata view, which repeats SteamLibrary).
+ops() {
+  awk '/^device /{m=(/fstype nfs4?/ && !/omarchy-nas/)}
+       m && /^[ \t]+[A-Z_]+:/ && NF>=9 {c[$1]+=$2; r[$1]+=$8}
+       END{for (k in c) if (c[k]) print k, c[k], r[k]}' "$stats" | sort
+}
+wire_bytes() {
+  awk '/^device /{m=(/fstype nfs4?/ && !/omarchy-nas/)}
+       m && /^[ \t]+bytes:/{s+=$6} END{printf "%d", s}' "$stats"
+}
+cache_reads() { awk -F'[ =]+' '/^CaRdOps/{print $3}' "$fscache" 2>/dev/null || echo 0; }
+
+ops_diff() { # before-file after-file
+  join "$1" "$2" | awk '{n=$4-$2; ms=$5-$3; if (n>0) {printf "  %-10s %7d requests %7.1f s summed (%4.1f ms each)\n", $1, n, ms/1000, ms/n; tn+=n; tms+=ms}}
+    END{printf "  %-10s %7d requests %7.1f s summed\n", "all", tn, tms/1000}'
+}
+
+drop_caches() { sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null || die "--cold needs sudo"; }
+
+cmd=${1:-}; shift || true
+case $cmd in
+  ops) ops ;;
+  watch)
+    secs=${1:-240}
+    before=$(mktemp) after=$(mktemp); trap 'rm -f "$before" "$after"' EXIT
+    ops >"$before"; p=$(wire_bytes); pc=$(cache_reads); total=0; start=$(date +%s)
+    for ((t = 2; t <= secs; t += 2)); do
+      sleep 2
+      n=$(wire_bytes); nc=$(cache_reads); total=$((total + n - p))
+      if ((n > p || nc > pc)); then
+        printf '%4ds  network %6.1f MB/s  cache reads %5d  total %6d MB\n' \
+          $(($(date +%s) - start)) "$(awk -v d=$((n - p)) 'BEGIN{print d/2/1048576}')" $((nc - pc)) $((total / 1048576))
+      fi
+      p=$n pc=$nc
+    done
+    ops >"$after"
+    echo "Network: $((total / 1048576)) MB in ${secs}s. NFS requests:"
+    ops_diff "$before" "$after"
+    ;;
+  replay)
+    dir=${1:-}; shift || true
+    [[ -d $dir ]] || die "usage: omarchy-nas-bench replay <dir> [--files N] [--bytes B] [--cold]"
+    files=5000 cold=false bytes=65536
+    while (($#)); do
+      case $1 in
+        --files) files=${2:?--files needs a number}; shift 2 ;;
+        --bytes) bytes=${2:?--bytes needs a number}; shift 2 ;;
+        --cold) cold=true; shift ;;
+        *) die "unknown option $1" ;;
+      esac
+    done
+    list=$(mktemp) before=$(mktemp) after=$(mktemp); trap 'rm -f "$list" "$before" "$after"' EXIT
+    # The same files every run: sorted, then every k-th, so the sample spans the tree.
+    find "$dir" -type f -print0 2>/dev/null | sort -z | tr '\0' '\n' >"$list.all"
+    awk -v n="$files" -v total="$(wc -l <"$list.all")" 'BEGIN{k=total/n; if (k<1) k=1} NR>=next_ {print; next_+=k}' next_=1 "$list.all" | head -n "$files" >"$list"
+    rm -f "$list.all"
+    $cold && drop_caches
+    ops >"$before"; w=$(wire_bytes); c=$(cache_reads)
+    t0=$(date +%s%N)
+    python3 - "$list" "$bytes" <<'EOF'
+import sys
+size = int(sys.argv[2])
+for path in open(sys.argv[1], encoding="utf-8", errors="surrogateescape"):
+    path = path.rstrip("\n")
+    try:
+        with open(path, "rb") as f:
+            if size:
+                f.read(size)
+    except OSError:
+        pass
+EOF
+    t1=$(date +%s%N)
+    ops >"$after"
+    printf '%d files in %.2f s (%s), network %d MB, cache reads %d. NFS requests:\n' \
+      "$(wc -l <"$list")" "$(awk -v a="$t0" -v b="$t1" 'BEGIN{print (b-a)/1e9}')" \
+      "$($cold && echo cold || echo warm)" $((($(wire_bytes) - w) / 1048576)) $(($(cache_reads) - c))
+    ops_diff "$before" "$after"
+    ;;
+  launch)
+    id=${1:-}; shift || true
+    [[ $id =~ ^[0-9]+$ ]] || die "usage: omarchy-nas-bench launch <game id> [seconds] [--cold] [--shots DIR]"
+    secs=240 cold=false shots=""
+    while (($#)); do
+      case $1 in
+        --cold) cold=true; shift ;;
+        --shots) shots=${2:?--shots needs a folder}; shift 2 ;;
+        [0-9]*) secs=$1; shift ;;
+        *) die "unknown option $1" ;;
+      esac
+    done
+    # Steam starts nothing while a game is still running (WaitingPrevProcess),
+    # so a run right after closing one would measure nothing.
+    for ((i = 0; i < 60; i++)); do
+      pgrep -f 'SteamLaunch AppId=' >/dev/null || break
+      ((i == 0)) && echo "Waiting for the running game to exit"
+      sleep 1
+    done
+    pgrep -f 'SteamLaunch AppId=' >/dev/null && die "a game is still running; quit it first"
+    $cold && drop_caches
+    if [[ -n $shots ]]; then
+      mkdir -p "$shots"
+      ( for ((t = 0; t <= secs; t += 5)); do grim -s 0.25 "$shots/$(printf %03d $t)s.png" 2>/dev/null; sleep 5; done ) &
+      shooter=$!
+    fi
+    echo "Launching $id at $(date +%T)"
+    systemd-run --user --collect -q steam "steam://rungameid/$id"
+    "$0" watch "$secs"
+    [[ -n ${shooter:-} ]] && kill "$shooter" 2>/dev/null
+    ;;
+  *) die "usage: omarchy-nas-bench watch [seconds] | replay <dir> [--files N] [--cold] | ops" ;;
+esac

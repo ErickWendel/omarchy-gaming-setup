@@ -1,0 +1,9 @@
+[Unit]
+Description=Follow the laptop's address for the games disk exports
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

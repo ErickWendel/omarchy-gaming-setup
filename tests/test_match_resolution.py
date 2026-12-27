@@ -14,7 +14,10 @@ MATCH = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MATCH
 LOADER.exec_module(MATCH)
 
-sys.modules.setdefault("vdf", mock.Mock())
+try:
+    import vdf  # noqa: F401  other tests need the real one
+except ImportError:
+    sys.modules["vdf"] = mock.Mock()
 OPTIONS_SPEC = importlib.util.spec_from_file_location(
     "launch_options", ROOT / "configure_launch_options.py"
 )
@@ -86,6 +89,92 @@ class ForzaConfigTests(unittest.TestCase):
         execvp.assert_called_once_with("game", ["game", "--flag"])
 
 
+CYBERPUNK = MATCH.GAMES["1091500"]
+CYBERPUNK_JSON = """{
+    "data": [{
+        "group_name": "/video/display",
+        "options": [
+            {
+                "name": "WindowMode",
+                "type": "string_list",
+                "is_dynamic": true,
+                "value": "Fullscreen",
+                "index": 2
+            },
+            {
+                "name": "Resolution",
+                "type": "string_list",
+                "is_dynamic": true,
+                "value": "1920x1080",
+                "index": 15
+            },
+            {
+                "name": "PhotoModeResolution",
+                "type": "string_list",
+                "value": "1920x1080"
+            }
+        ]
+    }]
+}
+"""
+
+
+class CyberpunkConfigTests(unittest.TestCase):
+    def test_rewrites_only_the_display_resolution(self):
+        text = MATCH.apply_resolution(CYBERPUNK_JSON, CYBERPUNK, 3440, 1440)
+        self.assertIn('"value": "3440x1440",\n                "index": 15', text)
+        self.assertIn('"name": "PhotoModeResolution",\n                "type": "string_list",\n'
+                      '                "value": "1920x1080"', text)
+        self.assertIn('"value": "Fullscreen"', text)
+
+    def test_unchanged_resolution_is_not_rewritten(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "UserSettings.json")
+            path.write_text(CYBERPUNK_JSON)
+            self.assertFalse(MATCH.update_config(path, CYBERPUNK, 1920, 1080))
+
+
+FIFA = MATCH.GAMES["2610707543"]
+FIFA_FILES = {
+    FIFA.prefix_path: '{\r\n  "ResolutionHeight": 1440,\r\n  "ResolutionWidth": 3440,\r\n  "FullScreen": true\r\n}',
+    FIFA.other_paths[0]: "\ufeffRESOLUTIONHEIGHT = 1440\r\nRESOLUTIONWIDTH = 3440\r\nDYNAMIC_RESOLUTION = 0\r\n",
+    FIFA.other_paths[1]: "ResolutionWidth = 3440  \t\nResolutionHeight = 1440\t\nDynamicResolution =  0\t\n",
+}
+
+
+class FifaConfigTests(unittest.TestCase):
+    def sync(self, root, files):
+        prefix = Path(root, "2610707543")
+        for name, text in files.items():
+            path = prefix / "pfx" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode())
+            path.chmod(0o664)
+        # Steam gives shortcuts SteamAppId=0; the prefix folder has the id.
+        env = {"SteamAppId": "0", "STEAM_COMPAT_DATA_PATH": str(prefix)}
+        with mock.patch.object(
+            MATCH, "read_monitors",
+            return_value=[{"width": 2560, "height": 1600, "focused": True}],
+        ), mock.patch.object(MATCH, "log"):
+            MATCH.sync(env)
+        return {name: prefix / "pfx" / name for name in files}
+
+    def test_all_three_files_change_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name, path in self.sync(root, FIFA_FILES).items():
+                want = FIFA_FILES[name].replace("3440", "2560").replace("1440", "1600")
+                self.assertEqual(path.read_bytes().decode(), want)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o664)
+
+    def test_a_file_without_the_setting_does_not_stop_the_others(self):
+        files = dict(FIFA_FILES)
+        files[FIFA.prefix_path] = "{}"
+        with tempfile.TemporaryDirectory() as root:
+            paths = self.sync(root, files)
+            self.assertEqual(paths[FIFA.prefix_path].read_text(), "{}")
+            self.assertIn("2560", paths[FIFA.other_paths[0]].read_text())
+
+
 class LaunchOptionTests(unittest.TestCase):
     wrapper = "/home/u/.local/bin/omarchy-match-resolution"
 
@@ -107,6 +196,25 @@ class LaunchOptionTests(unittest.TestCase):
     def test_is_idempotent(self):
         once = OPTIONS.with_wrapper("", self.wrapper)
         self.assertEqual(OPTIONS.with_wrapper(once, self.wrapper), once)
+
+    def test_cyberpunk_skips_the_launcher(self):
+        local = {}
+        OPTIONS.configure(local, self.wrapper, ["1091500"])
+        apps = local["UserLocalConfigStore"]["Software"]["Valve"]["Steam"]["apps"]
+        options = apps["1091500"]["LaunchOptions"]
+        self.assertEqual(options, f"{self.wrapper} %command% --launcher-skip")
+        self.assertEqual(OPTIONS.configure(local, self.wrapper, ["1091500"]), [])
+
+    def test_shortcut_options(self):
+        signed = 2610707543 - 2**32
+        data = {"shortcuts": {
+            "0": {"appid": signed, "LaunchOptions": 'A="$A:/x" %command% -launch'},
+            "1": {"appid": 5, "LaunchOptions": ""},
+        }}
+        self.assertEqual(OPTIONS.configure_shortcuts(data, self.wrapper, {"2610707543"}), ["2610707543"])
+        self.assertEqual(data["shortcuts"]["0"]["LaunchOptions"], f'A="$A:/x" {self.wrapper} %command% -launch')
+        self.assertEqual(data["shortcuts"]["1"]["LaunchOptions"], "")
+        self.assertEqual(OPTIONS.configure_shortcuts(data, self.wrapper, {"2610707543"}), [])
 
     def test_configure_only_managed_apps(self):
         local = {}

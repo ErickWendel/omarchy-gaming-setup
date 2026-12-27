@@ -1,0 +1,6 @@
+# Managed by omarchy-gaming-setup (components/stream-dock).
+# Let the logged-in user open MiraBox Stream Dock devices (USB vendor 5548).
+# Their hidraw nodes are root-only by default, so the Windows Stream Dock app
+# under Wine finds no device. Runs before 73-seat-late applies uaccess ACLs.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="5548", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="5548", TAG+="uaccess"

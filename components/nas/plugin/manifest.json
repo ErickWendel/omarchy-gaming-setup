@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "erickwendel.games-share",
+  "name": "Games share",
+  "version": "1.0.0",
+  "author": "erickwendel",
+  "description": "Shows the desktop's shared games disk: who has it mounted, transfer speed, cache and Wi-Fi link",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Games share",
+    "description": "Shared games disk status and speed",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

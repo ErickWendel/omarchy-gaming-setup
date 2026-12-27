@@ -13,13 +13,13 @@ config_file="$repo_dir/config/machine.env"
 source "$config_file"
 action=${1:-check}
 steam_root=${NFSU2_STEAM_ROOT:-$HOME/.local/share/Steam}
-game_dir=${NFSU2_GAME_DIR:-$GEXTENDED_MOUNT/Games/Need for Speed - Underground 2}
+game_dir=${NFSU2_GAME_DIR:-$GAMES_DIR/Need for Speed - Underground 2}
 # Non-Steam shortcut "SPEED2.exe".
 appid=${NFSU2_APPID:-2674037821}
 compat_dir=${NFSU2_COMPAT_DIR:-$steam_root/steamapps/compatdata/$appid}
 prefix="$compat_dir/pfx"
 proton=${NFSU2_PROTON:-$steam_root/compatibilitytools.d/UMU-Proton-10.0-4/proton}
-downloads=${NFSU2_DOWNLOADS:-$HOME/Downloads/nfsu2}
+downloads=${NFSU2_DOWNLOADS:-${GAMES_SETUP_DIR:-$GAMES_DIR/setup-files}/nfsu2}
 pinnacle_dir=${NFSU2_PINNACLE_DIR:-$(find "$downloads" -maxdepth 1 -type d -name 'PinancleofView*' 2>/dev/null | sort | tail -1)}
 vulkan_zip=${NFSU2_VULKAN_RT_ZIP:-$downloads/vulkan-runtime-components.zip}
 game_process=${NFSU2_PROCESS:-SPEED2.exe}
@@ -128,10 +128,23 @@ install_registry() {
   say "Prefix overrides and ReShade Vulkan layer registered"
 }
 
+# The Steam shortcut's launch option runs the wheel wrapper; the G923 path
+# also needs the NFSMW component's uinput bridge beside it.
+bin_dir=${NFSU2_BIN_DIR:-$HOME/.local/bin}
+wrapper_files=("$component_dir/nfsu2-wheel-wrapper" "$component_dir/../nfsmw/nfsmw-wheel-bridge")
+install_wrapper() {
+  local src
+  for src in "${wrapper_files[@]}"; do
+    same "$src" "$bin_dir/$(basename -- "$src")" && continue
+    install -Dm755 "$src" "$bin_dir/$(basename -- "$src")" || { warn "cannot install $src"; return 1; }
+    say "Installed $bin_dir/$(basename -- "$src")"
+  done
+}
+
 install_component() {
   if game_running; then warn "NFSU2 is running; close it and rerun"; return 1; fi
   local failed=() step
-  for step in files dxvk loader registry; do
+  for step in wrapper files dxvk loader registry; do
     "install_$step" || failed+=("$step")
   done
   ((${#failed[@]} == 0)) || { warn "steps that need attention: ${failed[*]}"; return 1; }
@@ -153,6 +166,11 @@ check_component() {
   ok() { printf 'OK   nfsu2: %s\n' "$*"; }
   fail() { printf 'FAIL nfsu2: %s\n' "$*"; failures=$((failures + 1)); }
 
+  local src
+  for src in "${wrapper_files[@]}"; do
+    same "$src" "$bin_dir/$(basename -- "$src")" && ok "$(basename -- "$src") installed" \
+      || fail "$bin_dir/$(basename -- "$src") missing or outdated"
+  done
   if [[ ! -f $game_dir/SPEED2.exe ]]; then fail "game not found: $game_dir"; return "$failures"; fi
   [[ -f $game_dir/reshade32.dll && -d $game_dir/reshade-shaders ]] && ok "Pinnacle of View installed" \
     || fail "Pinnacle of View files missing"

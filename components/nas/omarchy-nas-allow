@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Point the NFS exports at the laptop's current IPv4 addresses, looked up over
+# mDNS, so only the laptop can mount the games disk. With both cable and Wi-Fi
+# up the laptop announces one address per interface and talks NFS from the
+# wired one, so every announced address is allowed. Run as root by
+# omarchy-nas-allow.timer. While the laptop is off the last exports stay as
+# they are; they change only when its address does.
+set -uo pipefail
+
+conf=${OMARCHY_NAS_CONF:-/etc/omarchy-nas.conf}
+exports=${OMARCHY_NAS_EXPORTS:-/etc/exports.d/omarchy-nas.exports}
+resolve=${OMARCHY_NAS_RESOLVE:-avahi_addresses}
+exportfs_cmd=${OMARCHY_NAS_EXPORTFS:-exportfs}
+
+[[ -r $conf ]] || { echo "omarchy-nas-allow: missing $conf" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$conf" # NAS_CLIENT, NAS_ROOT, NAS_SHARES (space separated)
+
+# Prints "name<TAB>address" per IPv4 address avahi has for the name. avahi-resolve
+# returns only one of them, so ask avahi's record browser for all A records.
+avahi_addresses() {
+  local name=$2
+  python3 - "$name" <<'PY' 2>/dev/null || avahi-resolve-host-name -4 "$name" 2>/dev/null
+import socket, sys
+import dbus
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+DBusGMainLoop(set_as_default=True)
+name = sys.argv[1]
+bus = dbus.SystemBus()
+server = dbus.Interface(bus.get_object("org.freedesktop.Avahi", "/"), "org.freedesktop.Avahi.Server")
+path = server.RecordBrowserNew(-1, 0, name, 1, 1, dbus.UInt32(0))  # any interface, IPv4, IN, A
+found = set()
+def item(iface, proto, n, cls, typ, rdata, flags):
+    if len(rdata) == 4:
+        found.add(socket.inet_ntoa(bytes(rdata)))
+bus.add_signal_receiver(item, "ItemNew", "org.freedesktop.Avahi.RecordBrowser", path=path)
+loop = GLib.MainLoop()
+GLib.timeout_add(1500, loop.quit)
+loop.run()
+if not found:
+    sys.exit(1)
+for ip in sorted(found):
+    print(f"{name}\t{ip}")
+PY
+}
+
+ips=()
+while read -r _ addr; do
+  [[ $addr =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && ips+=("$addr")
+done < <("$resolve" -4 "$NAS_CLIENT" 2>/dev/null)
+if ((${#ips[@]} == 0)); then
+  echo "omarchy-nas-allow: $NAS_CLIENT is not on the network; exports unchanged"
+  exit 0
+fi
+
+# Each share is its own btrfs subvolume, so each is its own export with a
+# fixed fsid: the laptop mounts them separately and never sees two
+# subvolumes' inode numbers under one filesystem.
+fsid() { printf '%s' "$1" | cksum | awk '{ print $1 % 2147483647 + 1 }'; }
+new=$(
+  printf '# Managed by omarchy-gaming-setup components/nas (omarchy-nas-allow); %s = %s\n' "$NAS_CLIENT" "${ips[*]}"
+  for share in $NAS_SHARES; do
+    path="$NAS_ROOT/$share"
+    line=$path
+    for ip in "${ips[@]}"; do
+      line+=" $ip(rw,sync,no_subtree_check,fsid=$(fsid "$path"))"
+    done
+    printf '%s\n' "$line"
+  done
+)
+
+if [[ -f $exports ]] && [[ $(cat -- "$exports") == "$new" ]]; then
+  exit 0
+fi
+mkdir -p -- "$(dirname -- "$exports")"
+printf '%s\n' "$new" >"$exports.tmp" && mv -f -- "$exports.tmp" "$exports"
+"$exportfs_cmd" -ra || { echo "omarchy-nas-allow: exportfs -ra failed" >&2; exit 1; }
+echo "omarchy-nas-allow: exports now allow $NAS_CLIENT at ${ips[*]}"

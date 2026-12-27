@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Turn the Elgato Prompter's screen off and on: status|on|off|toggle.
+# Off disables its Hyprland output, so DisplayLink stops sending and the
+# Prompter's backlight goes off. Installed by components/prompter; the
+# erickwendel.prompter bar widget calls it.
+# status prints on, off or absent (not plugged in or no driver).
+set -uo pipefail
+
+hyprctl_cmd=${PROMPTER_HYPRCTL:-hyprctl}
+description=${PROMPTER_DESCRIPTION:-Elgato Prom}
+
+# The Prompter's output and whether it is disabled, as "<name> <true|false>".
+find_output() {
+  "$hyprctl_cmd" monitors all -j 2>/dev/null |
+    jq -r --arg d "$description" 'first(.[] | select(.description | contains($d)) | "\(.name) \(.disabled)") // empty'
+}
+
+set_disabled() { # output, true|false
+  # The output name goes into Lua: accept only a plain connector name.
+  [[ $1 =~ ^[A-Za-z0-9-]+$ ]] || { echo "unexpected output name: $1" >&2; return 1; }
+  local extra=""
+  # Coming back, the output needs a mode; displays.lua then lines it up.
+  [[ $2 == false ]] && extra=', mode = "preferred", position = "auto"'
+  "$hyprctl_cmd" dispatch "function() hl.monitor({ output = \"$1\", disabled = $2$extra }) end" >/dev/null
+}
+
+read -r output disabled < <(find_output)
+state=absent
+[[ -n ${output:-} ]] && { [[ $disabled == true ]] && state=off || state=on; }
+
+case ${1:-status} in
+  status) echo "$state" ;;
+  on|off|toggle)
+    [[ $state == absent ]] && { echo "Elgato Prompter not found" >&2; exit 1; }
+    want=$1
+    [[ $want == toggle ]] && { [[ $state == on ]] && want=off || want=on; }
+    [[ $want == "$state" ]] && exit 0
+    if [[ $want == off ]]; then set_disabled "$output" true; else set_disabled "$output" false; fi
+    ;;
+  *) echo "usage: $0 status|on|off|toggle" >&2; exit 2 ;;
+esac

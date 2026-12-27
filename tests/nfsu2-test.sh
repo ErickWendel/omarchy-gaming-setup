@@ -7,6 +7,7 @@ test_root=$(mktemp -d)
 trap 'rm -rf -- "$test_root"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+export NFSU2_BIN_DIR="$test_root/bin"
 export NFSU2_STEAM_ROOT="$test_root/steam"
 export NFSU2_GAME_DIR="$test_root/games/Need for Speed - Underground 2"
 export NFSU2_COMPAT_DIR="$NFSU2_STEAM_ROOT/steamapps/compatdata/1"
