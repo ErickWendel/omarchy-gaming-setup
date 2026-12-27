@@ -48,7 +48,7 @@ YARG keeps its settings per user in `~/.config/unity3d/YARC/YARG/release`.
 Like `omarchy-pcsx2`:
 
 - Your launches share `settings.json`, `profiles` (players and controller
-  bindings) and `custom` (themes, presets) through
+  bindings) and `custom` (themes, presets) and `playlists` (since 2026-12-27) through
   `/wdblack_4TB/Games/YARC/omarchy-shared-settings`, newest file wins: each
   start takes the shared files newer than yours, and each start and exit
   publishes yours that are newer than the shared ones. The desktop and the
@@ -307,7 +307,9 @@ to every YARG settings folder it finds (Windows prefix, and Linux
 nightly/release). It replaces only its own playlists, marked Author
 `omarchy`, so Favorites and playlists you made yourself stay. Close YARG
 before running it, because YARG reads playlists when it starts. Run it again
-after adding songs or dedupe changes. 2026-11-21: 28 playlists, 7,134 songs.
+after adding songs or dedupe changes. The playlists then reach the other
+machine through the shared settings at its next YARG start (before
+2026-12-27 they were not shared, and the laptop had only Favorites). 2026-11-21: 28 playlists, 7,134 songs.
 
 Two more playlists cover the whole library (all four YARG song folders):
 

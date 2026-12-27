@@ -31,7 +31,10 @@ unity_dir=${XDG_CONFIG_HOME:-$HOME/.config}/unity3d/YARC/YARG
 # Which YARC install to start: nightly (career mode; builds tagged bNNNN) or
 # stable (vX.Y.Z). Falls back to the newest install of any kind.
 channel=${OMARCHY_YARG_CHANNEL:-nightly}
-shared_items=(settings.json profiles custom)
+# playlists: the per-game, video and Brazilian playlists (game-playlists.py)
+# and Favorites. Entries are chart hashes, so the same files work on any
+# machine; before 2026-12-27 they were not shared and the laptop had none.
+shared_items=(settings.json profiles custom playlists)
 # Which build: linux (the YARC launcher's install; the default since
 # 2026-11-21, the only one that sees PS3 Guitar Hero drums and guitars) or
 # windows (the Windows zip under GE-Proton; plays H.264 song videos and

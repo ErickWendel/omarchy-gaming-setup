@@ -36,12 +36,14 @@ chmod +x "$install_dir/YARG"
 echo '{"SongFolders": [], "VSync": true}' >"$owner_cfg/settings.json"
 echo '{"bind": 1}' >"$owner_cfg/profiles/bindings.json"
 echo score >"$owner_cfg/scores/scores.db"
+mkdir -p "$owner_cfg/playlists"; echo '{"Name": "Guitar Hero III"}' >"$owner_cfg/playlists/gh3.json"
 OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$owner_cfg "$launcher" -arg
 [[ $(cat "$test_root/ran") == "$install_dir -download-location $OMARCHY_YARG_DIR -arg" ]] || fail "YARG not run from its folder with arguments"
 python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["SongFolders"]==[sys.argv[2]] and d["VSync"]' \
   "$owner_cfg/settings.json" "$songs" || fail "owner settings lack the song folder"
 [[ -f $shared/settings.json && -f $shared/profiles/bindings.json ]] || fail "owner settings not published"
 [[ ! -e $shared/scores ]] || fail "scores were published"
+[[ -f $shared/playlists/gh3.json ]] || fail "owner playlists not published"
 
 # Owner on another machine (the laptop): takes the shared files newer than
 # its own at start; keeps its own when they are newer and publishes them.
@@ -52,6 +54,7 @@ echo '[]' >"$lap_cfg/profiles/bindings.json"
 touch -d '2 days ago' "$lap_cfg/settings.json" "$lap_cfg/profiles/bindings.json"
 OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$lap_cfg "$launcher"
 grep -q '"bind": 1' "$lap_cfg/profiles/bindings.json" || fail "owner did not take newer shared bindings"
+[[ -f $lap_cfg/playlists/gh3.json ]] || fail "laptop did not take the shared playlists"
 python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["VSync"]' "$lap_cfg/settings.json" || fail "owner did not take newer shared settings"
 echo '{"bind": 2}' >"$lap_cfg/profiles/bindings.json"    # changed on the laptop: newest
 # rsync --update skips a file with the same mtime and size, so make it newer
