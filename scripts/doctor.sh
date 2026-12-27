@@ -42,6 +42,11 @@ hyprland_check() {
   else
     warn "Steam: resolution wrapper missing or outdated: $wrapper"; status=1
   fi
+  if "$repo_dir/components/steam/repair-proton-owner" --check; then
+    ok "Steam: every Proton build belongs to this account"
+  else
+    warn "Steam: games on these Protons will not start; run components/steam/repair-proton-owner"; status=1
+  fi
   return "$status"
 }
 

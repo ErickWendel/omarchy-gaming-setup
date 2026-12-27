@@ -6,3 +6,10 @@ o.window({ class = "^steam_app_244210$", title = "^Content Manager$" }, {
   center = true,
   size = { 1600, 900 },
 })
+
+-- The race opened on whichever monitor had focus. Send it fullscreen to the
+-- ultrawide, by description because the connector name changes with the port.
+o.window({ class = "^steam_app_244210$", title = "^Assetto Corsa$" }, {
+  monitor = "desc:LG Electronics LG ULTRAWIDE",
+  fullscreen = true,
+})

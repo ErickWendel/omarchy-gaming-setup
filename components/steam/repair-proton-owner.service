@@ -1,0 +1,11 @@
+[Unit]
+Description=Take back Proton builds the Steam guest account updated
+# Before anything that starts at login, Steam included, can use Proton.
+Before=graphical-session-pre.target xdg-desktop-autostart.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/lib/omarchy-gaming-setup/repair-proton-owner
+
+[Install]
+WantedBy=graphical-session-pre.target

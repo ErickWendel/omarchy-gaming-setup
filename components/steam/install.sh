@@ -38,6 +38,14 @@ else
     --localconfig "${localconfigs[0]}" --wrapper "$wrapper"
 fi
 
+# The Steam guest shares this install. A Proton it updated cannot start games
+# here until its files belong to this account again: check now and at login.
+install -Dm755 "$component_dir/repair-proton-owner" "$HOME/.local/lib/omarchy-gaming-setup/repair-proton-owner"
+install -Dm644 "$component_dir/repair-proton-owner.service" "$HOME/.config/systemd/user/repair-proton-owner.service"
+systemctl --user daemon-reload
+systemctl --user enable repair-proton-owner.service >/dev/null 2>&1
+"$component_dir/repair-proton-owner" || echo "Some Proton builds were not repaired (see above); rerun this script later." >&2
+
 # Pin Mortal Kombat 1, Forza Horizon 5 and Cyberpunk 2077 to stable Proton 11. On Proton
 # Experimental every weekly update can make Steam re-download and replay
 # their whole Vulkan shader cache.

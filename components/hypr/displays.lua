@@ -61,20 +61,32 @@ local function arrange()
   return monitors[1]
 end
 
+-- XWayland has a primary monitor of its own. Without one, Wine takes the first
+-- output, the 1920x1080 HDMI one, and Assetto Corsa put its 3440x1440 picture
+-- into a 1920x1080 window. XWayland learns about a new layout a moment after
+-- Hyprland does, hence the delay.
+local function arrange_all()
+  local main = arrange()
+  if main then
+    hl.exec_cmd("sleep 2; command -v xrandr >/dev/null && xrandr --output '" .. main.name .. "' --primary")
+  end
+  return main
+end
+
 -- Monitors are not there yet when Hyprland first reads the config; each one
 -- that turns up rearranges them all.
-arrange()
+arrange_all()
 
 hl.on("monitor.added", function()
-  arrange()
+  arrange_all()
 end)
 
 hl.on("monitor.removed", function()
-  hl.timer(arrange, { type = "oneshot", timeout = 1 })
+  hl.timer(arrange_all, { type = "oneshot", timeout = 1 })
 end)
 
 hl.on("hyprland.start", function()
-  local main = arrange()
+  local main = arrange_all()
   if main then
     hl.dispatch(hl.dsp.focus({ monitor = main.name }))
   end
