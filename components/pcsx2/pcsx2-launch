@@ -18,6 +18,24 @@ export SDL_JOYSTICK_HIDAPI_PS5=0
 # button included) to the Big Picture window behind the game.
 export QT_QPA_PLATFORM=xcb
 
+# On the laptop (RTX 5080 + Radeon 610M) Vulkan lists the integrated GPU
+# first, and PCSX2 with no adapter set takes the first one: Bomba Patch ran
+# under 20 fps on the 610M. Put the NVIDIA GPU first through Mesa's
+# device-select layer. The adapter is not pinned in PCSX2.ini because that
+# file is shared with the desktop, whose GPU has a different name.
+nvidia_vulkan_device() {
+  local dev
+  for dev in /sys/bus/pci/devices/*; do
+    [[ $(<"$dev/vendor") == 0x10de && $(<"$dev/class") == 0x03* ]] || continue
+    printf '10de:%s\n' "$(sed 's/^0x//' "$dev/device")"
+    return
+  done 2>/dev/null
+}
+if [[ -z ${MESA_VK_DEVICE_SELECT:-} ]]; then
+  nvidia_device=$(nvidia_vulkan_device || true)
+  [[ -n $nvidia_device ]] && export MESA_VK_DEVICE_SELECT=$nvidia_device
+fi
+
 # --omarchy-diagnose prints the diagnostics and exits. OMARCHY_PCSX2_DIAGNOSE=1
 # (for example as a Steam launch option: OMARCHY_PCSX2_DIAGNOSE=1 %command%)
 # appends them to a bounded log and then starts PCSX2, so a Steam launch can
@@ -97,6 +115,7 @@ print_diagnostics() {
   printf 'launcher=%s\n' "$0"
   printf 'pcsx2=%s\n' "$pcsx2"
   printf 'config_dir=%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/PCSX2"
+  printf 'MESA_VK_DEVICE_SELECT=%s\n' "${MESA_VK_DEVICE_SELECT:-}"
   printf 'SDL_JOYSTICK_HIDAPI_PS4=%s\n' "$SDL_JOYSTICK_HIDAPI_PS4"
   printf 'SDL_JOYSTICK_HIDAPI_PS5=%s\n' "$SDL_JOYSTICK_HIDAPI_PS5"
   printf 'SteamGameId=%s\n' "${SteamGameId:-${SteamAppId:-}}"
