@@ -54,6 +54,9 @@ OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$lap_cfg "$launcher"
 grep -q '"bind": 1' "$lap_cfg/profiles/bindings.json" || fail "owner did not take newer shared bindings"
 python3 -I -c 'import json,sys; assert json.load(open(sys.argv[1]))["VSync"]' "$lap_cfg/settings.json" || fail "owner did not take newer shared settings"
 echo '{"bind": 2}' >"$lap_cfg/profiles/bindings.json"    # changed on the laptop: newest
+# rsync --update skips a file with the same mtime and size, so make it newer
+# than the copy the last launch published even within the same second.
+touch -d '+1 minute' "$lap_cfg/profiles/bindings.json"
 OMARCHY_YARG_OWNER=$me OMARCHY_YARG_CONFIG=$lap_cfg "$launcher"
 grep -q '"bind": 2' "$lap_cfg/profiles/bindings.json" || fail "older shared bindings overwrote the laptop's newer ones"
 grep -q '"bind": 2' "$shared/profiles/bindings.json" || fail "laptop's newer bindings not published"
