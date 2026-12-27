@@ -191,12 +191,15 @@ fi
 #
 # On Wayland YARG opens on the display Unity saved (UnitySelectMonitor), not
 # on the focused one, so pass -monitor for OMARCHY_YARG_MONITOR (a Hyprland
-# output name such as DP-1); by default the largest monitor. Unity lists the
-# outputs in Hyprland's id order and -monitor counts from 1.
-pick_monitor() { # [wine]: Wine's numbering, printed as "index width height"
+# output name such as DP-1); by default the largest monitor. -monitor counts
+# from 1, and Unity (like Wine) numbers the outputs left to right, not by
+# Hyprland id: on the laptop the TV (HDMI-A-1, id 1, x=0) is Unity's 1 and
+# the built-in screen (eDP-2, id 0) its 2, so id order put YARG on the laptop
+# screen (2026-12-27). On the desktop the two orders are the same.
+pick_monitor() { # [wine]: printed as "index width height"
   command -v hyprctl >/dev/null && command -v jq >/dev/null || return 0
   hyprctl -j monitors 2>/dev/null | jq -r --arg name "${OMARCHY_YARG_MONITOR:-}" --arg want "${1:-}" '
-    ((if $want == "wine" then sort_by(.x, .y) else sort_by(.id) end) | to_entries) as $all
+    (sort_by(.x, .y) | to_entries) as $all
     | (if $name != "" then [$all[] | select(.value.name == $name)]
        else [$all | max_by(.value.width * .value.height)] end)
     | first | select(. != null)
