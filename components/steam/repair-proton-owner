@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Take back Proton builds that the Steam guest account installed or updated.
+
+The guest shares this Steam install, so a Proton it updates ends up with files
+owned by the guest. On the first launch after an update Proton chmods its own
+files, which only their owner may do: it dies with "PermissionError: Operation
+not permitted" and the game closes at once with no message (Forza Horizon 5 and
+Mortal Kombat 1 on Proton 11.0, 2026-12-26).
+
+ACLs let this account write to the folders but not chown, so each affected
+build is copied (a reflink on btrfs; the copy belongs to whoever makes it, and
+keeps modes, times and ACLs) and swapped in. No root needed. Builds in use are
+left alone. --check only reports, and exits 1 when something needs repair.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+STEAM_ROOT = Path.home() / ".local/share/Steam"
+
+
+def libraries(steam_root: Path) -> list[Path]:
+    paths = [steam_root]
+    try:
+        text = (steam_root / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8")
+        paths += [Path(p) for p in re.findall(r'"path"\s+"([^"]+)"', text)]
+    except OSError:
+        pass
+    return list(dict.fromkeys(p.resolve() for p in paths))
+
+
+def protons(steam_root: Path) -> list[Path]:
+    return sorted(
+        manifest.parent
+        for library in libraries(steam_root)
+        for manifest in (library / "steamapps/common").glob("*/steampipe_fixups.json")
+    )
+
+
+def foreign_files(proton: Path, uid: int) -> int:
+    """How many files Proton has to chmod that ``uid`` does not own."""
+    paths = json.loads((proton / "steampipe_fixups.json").read_text())["no_write_paths"]
+    count = 0
+    for name in paths:
+        try:
+            count += os.lstat(proton / name).st_uid != uid
+        except FileNotFoundError:
+            pass
+    return count
+
+
+def in_use(proton: Path) -> bool:
+    needle = os.fsencode(str(proton)) + b"/"
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            if needle in (process / "cmdline").read_bytes() or needle in (process / "maps").read_bytes():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def repair(proton: Path) -> None:
+    new = proton.with_name(f".{proton.name}.repair-new")
+    old = proton.with_name(f".{proton.name}.repair-old")
+    if old.exists():
+        raise RuntimeError(f"left over from an interrupted repair, check it first: {old}")
+    if new.exists():
+        shutil.rmtree(new)
+    subprocess.run(["cp", "-a", "--reflink=auto", "--", str(proton), str(new)], check=True)
+    proton.rename(old)
+    try:
+        new.rename(proton)
+    except OSError:
+        old.rename(proton)
+        raise
+    shutil.rmtree(old)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--steam-root", type=Path, default=STEAM_ROOT)
+    parser.add_argument("--uid", type=int, default=os.getuid(), help=argparse.SUPPRESS)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+
+    status = 0
+    for proton in protons(args.steam_root):
+        try:
+            foreign = foreign_files(proton, args.uid)
+            if not foreign:
+                continue
+            if args.check:
+                print(f"{proton}: {foreign} files belong to another account")
+                status = 1
+            elif in_use(proton):
+                print(f"{proton}: in use, not repaired; close its games and rerun", file=sys.stderr)
+                status = 1
+            else:
+                repair(proton)
+                print(f"{proton}: repaired ({foreign} files belonged to another account)")
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+            print(f"{proton}: {error}", file=sys.stderr)
+            status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
