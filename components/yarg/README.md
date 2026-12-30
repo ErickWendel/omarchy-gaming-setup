@@ -48,7 +48,7 @@ YARG keeps its settings per user in `~/.config/unity3d/YARC/YARG/release`.
 Like `omarchy-pcsx2`:
 
 - Your launches share `settings.json`, `profiles` (players and controller
-  bindings) and `custom` (themes, presets) through
+  bindings) and `custom` (themes, presets) and `playlists` (since 2026-12-27) through
   `/wdblack_4TB/Games/YARC/omarchy-shared-settings`, newest file wins: each
   start takes the shared files newer than yours, and each start and exit
   publishes yours that are newer than the shared ones. The desktop and the
@@ -77,8 +77,14 @@ Vulkan on Wayland quits at start with the NVIDIA driver ("Surface already has
 a fifo"), which is why OpenGL is used.
 
 On Wayland, YARG opens on the display Unity saved, not the focused one, so the
-launcher adds `-monitor N` for the largest monitor (the ultrawide), or for
-`OMARCHY_YARG_MONITOR=<output>` (for example `HDMI-A-1`). Use
+launcher adds `-monitor N` for the largest monitor (the ultrawide, or the TV
+on the laptop), or for
+`OMARCHY_YARG_MONITOR=<output>` (for example `HDMI-A-1`). Unity counts
+monitors from 1 in the order Wayland announced them to clients, which is
+neither Hyprland's id order nor left to right: on the laptop the TV came
+first at one start and second at the next, after it reconnected when its
+Game Mode was switched on. The launcher reads that order from the Wayland
+registry itself (falling back to left to right; fixed 2026-12-27). Use
 `OMARCHY_YARG_BACKEND=x11` to go back to XWayland. A `-force-x11`,
 `-force-wayland` or `-monitor` argument always wins.
 
@@ -109,7 +115,9 @@ GH drum kit `12ba:0120` and GH5 guitars `12ba:0100`) and Wii Rock Band ones
 (`1bad:*`) are recognised by YARG from their raw HID reports. Proton's
 winebus (and the Linux build) read them from `/dev/hidraw*`, which is
 root-only by default; without access they show up as plain joysticks or not
-at all. `install-instruments.sh` installs `71-omarchy-yarg-instruments.rules`
+at all. `install-instruments.sh` (run by `setup.sh` as the "YARG
+instruments" module, checked by `scripts/doctor.sh`) installs
+`71-omarchy-yarg-instruments.rules`
 (tags those nodes `uaccess`, needs sudo); `install-instruments.sh check`
 lists connected instruments and whether they are readable.
 
@@ -125,6 +133,14 @@ before starting YARG, then add the instrument under Profiles / Players.
 
 Bind the PS3 guitar through YARG's `PS3GuitarHeroGuitar` entry, not the
 generic `Linux::...GuitarHero5forPlayStationR3` joystick (no fret layout).
+Each dongle shows up twice: HIDrogen's raw HID device and the kernel's
+joystick node (`Linux::...`). On 2026-12-27 the drums profile picked up the
+guitar twice in a row (`PS3GuitarHeroGuitar` and its `Linux::...` joystick,
+with a NullReferenceException in `ShowQuickBind`), likely because the
+guitar's tilt sensor sends input all the time. The drums player then held the
+guitar, and YARG did not offer it to any other player. Connect the guitar
+profile first, then the drums, and keep the guitar still. The drums profile
+should list only `PS3FiveLaneDrumkit`; remove any other device from it.
 Identical dongles have no serial and YARG stores the same device hash for
 each, so with two guitar dongles plugged in and one guitar paired it may read
 the empty one (frets show nothing on the Binds screen). Unplug the unpaired
@@ -293,7 +309,9 @@ to every YARG settings folder it finds (Windows prefix, and Linux
 nightly/release). It replaces only its own playlists, marked Author
 `omarchy`, so Favorites and playlists you made yourself stay. Close YARG
 before running it, because YARG reads playlists when it starts. Run it again
-after adding songs or dedupe changes. 2026-11-21: 28 playlists, 7,134 songs.
+after adding songs or dedupe changes. The playlists then reach the other
+machine through the shared settings at its next YARG start (before
+2026-12-27 they were not shared, and the laptop had only Favorites). 2026-11-21: 28 playlists, 7,134 songs.
 
 Two more playlists cover the whole library (all four YARG song folders):
 

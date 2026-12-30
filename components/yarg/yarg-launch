@@ -31,7 +31,10 @@ unity_dir=${XDG_CONFIG_HOME:-$HOME/.config}/unity3d/YARC/YARG
 # Which YARC install to start: nightly (career mode; builds tagged bNNNN) or
 # stable (vX.Y.Z). Falls back to the newest install of any kind.
 channel=${OMARCHY_YARG_CHANNEL:-nightly}
-shared_items=(settings.json profiles custom)
+# playlists: the per-game, video and Brazilian playlists (game-playlists.py)
+# and Favorites. Entries are chart hashes, so the same files work on any
+# machine; before 2026-12-27 they were not shared and the laptop had none.
+shared_items=(settings.json profiles custom playlists)
 # Which build: linux (the YARC launcher's install; the default since
 # 2026-11-21, the only one that sees PS3 Guitar Hero drums and guitars) or
 # windows (the Windows zip under GE-Proton; plays H.264 song videos and
@@ -191,12 +194,73 @@ fi
 #
 # On Wayland YARG opens on the display Unity saved (UnitySelectMonitor), not
 # on the focused one, so pass -monitor for OMARCHY_YARG_MONITOR (a Hyprland
-# output name such as DP-1); by default the largest monitor. Unity lists the
-# outputs in Hyprland's id order and -monitor counts from 1.
-pick_monitor() { # [wine]: Wine's numbering, printed as "index width height"
+# output name such as DP-1); by default the largest monitor. -monitor counts
+# from 1 in the order the outputs were announced to Wayland clients (the
+# registry order), which is neither Hyprland's id order nor left to right:
+# on the laptop the TV came first at one start and second at the next, after
+# it reconnected when Game Mode was switched on (2026-12-27). wayland_outputs
+# reads that order the way Unity does; left to right is the fallback. Wine
+# (the Windows build) numbers monitors left to right.
+wayland_outputs() { # connector names in registry order, one per line
+  if [[ -n ${OMARCHY_YARG_OUTPUT_ORDER+set} ]]; then
+    printf '%s\n' $OMARCHY_YARG_OUTPUT_ORDER
+    return
+  fi
+  [[ -n ${XDG_RUNTIME_DIR:-} ]] || return 0
+  timeout 3 python3 -I - 2>/dev/null <<'EOF' || true
+import os, socket, struct, sys
+path = os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
+s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(path)
+next_id = 2
+def new_id():
+    global next_id; next_id += 1; return next_id - 1
+def send(obj, op, payload=b""):
+    s.sendall(struct.pack("<II", obj, (8 + len(payload)) << 16 | op) + payload)
+def wstr(t):
+    b = t.encode() + b"\0"; return struct.pack("<I", len(b)) + b + b"\0" * (-len(b) % 4)
+def rstr(p, o=0):
+    n = struct.unpack_from("<I", p, o)[0]; return p[o+4:o+4+n-1].decode(errors="replace"), o + 4 + ((n + 3) & ~3)
+buf = b""
+def until(cb):  # yields events until wl_callback cb is done
+    global buf
+    while True:
+        while len(buf) >= 8:
+            obj, so = struct.unpack_from("<II", buf); size = so >> 16
+            if size < 8 or len(buf) < size: break
+            ev, buf = (obj, so & 0xffff, buf[8:size]), buf[size:]
+            if ev[0] == 1 and ev[1] == 0: sys.exit("wayland error: " + rstr(ev[2], 8)[0])
+            if ev[0] == cb: return
+            yield ev
+        data = s.recv(65536)
+        if not data: sys.exit("wayland connection closed")
+        buf += data
+registry = new_id(); send(1, 1, struct.pack("<I", registry))
+cb = new_id(); send(1, 0, struct.pack("<I", cb))
+outputs = []
+for obj, op, p in until(cb):
+    if obj == registry and op == 0:
+        name = struct.unpack_from("<I", p)[0]; iface, o = rstr(p, 4); ver = struct.unpack_from("<I", p, o)[0]
+        if iface == "wl_output": outputs.append((name, ver))
+ids = {}
+for i, (name, ver) in enumerate(outputs):
+    oid = new_id(); ids[oid] = i
+    send(registry, 0, struct.pack("<I", name) + wstr("wl_output") + struct.pack("<II", min(ver, 4), oid))
+cb = new_id(); send(1, 0, struct.pack("<I", cb))
+names = [None] * len(outputs)
+for obj, op, p in until(cb):
+    if obj in ids and op == 4: names[ids[obj]] = rstr(p)[0]
+print("\n".join(n or "?" for n in names))
+EOF
+}
+
+pick_monitor() { # [wine]: printed as "index width height"
   command -v hyprctl >/dev/null && command -v jq >/dev/null || return 0
-  hyprctl -j monitors 2>/dev/null | jq -r --arg name "${OMARCHY_YARG_MONITOR:-}" --arg want "${1:-}" '
-    ((if $want == "wine" then sort_by(.x, .y) else sort_by(.id) end) | to_entries) as $all
+  local order='[]'
+  [[ ${1:-} == wine ]] || order=$(wayland_outputs | jq -R . | jq -sc .) || order='[]'
+  hyprctl -j monitors 2>/dev/null | jq -r --arg name "${OMARCHY_YARG_MONITOR:-}" --arg want "${1:-}" --argjson order "${order:-[]}" '
+    (if $want != "wine" and length > 0 and all(.[]; .name as $n | $order | index($n))
+     then sort_by(.name as $n | $order | index($n))
+     else sort_by(.x, .y) end | to_entries) as $all
     | (if $name != "" then [$all[] | select(.value.name == $name)]
        else [$all | max_by(.value.width * .value.height)] end)
     | first | select(. != null)
