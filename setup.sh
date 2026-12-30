@@ -83,6 +83,7 @@ case "$mode" in
     component Keyboard; "$repo_dir/components/keyboard/keyboard.sh" dry-run
     component "Keyboard wake"; "$repo_dir/components/keyboard-wake/keyboard-wake.sh" dry-run
     component "Lid hibernate"; "$repo_dir/components/lid-hibernate/lid-hibernate.sh" dry-run
+    component "Battery saver"; "$repo_dir/components/battery-saver/battery-saver.sh" dry-run
     component "Games disk sharing"; "$repo_dir/components/nas/nas.sh" dry-run
     component "Elgato Prompter"; "$repo_dir/components/prompter/prompter.sh" dry-run
     component "Session restore"; "$repo_dir/components/last-session/last-session.sh" dry-run
@@ -130,6 +131,7 @@ case "$mode" in
     run "Lid hibernate" "$repo_dir/components/lid-hibernate/lid-hibernate.sh" install
     run "Games disk sharing" "$repo_dir/components/nas/nas.sh" install
     run "Hyprland game rules" "$repo_dir/components/hypr/install.sh"
+    run "Battery saver" "$repo_dir/components/battery-saver/battery-saver.sh" install
     # After displays.lua: its rule must load last to keep the screen off.
     run "Elgato Prompter" "$repo_dir/components/prompter/prompter.sh" install
     run "Login apps" "$repo_dir/components/login-apps/login-apps.sh" install

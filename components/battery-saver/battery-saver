@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Battery saver watcher: apply|watch.
+#
+# On battery the laptop screen drops to 60 Hz and its brightness is capped;
+# back on external power both return. The refresh rate is applied by
+# ~/.config/hypr/battery-saver.lua, which reads the mode written here, so a
+# config reload (an edit, the monitor panel) keeps 60 Hz instead of putting the
+# panel's saved 240 Hz back.
+#
+# watch also warns when a monitor is plugged into a port Hyprland was started
+# without (see 40-omarchy-gaming-igpu-only): it needs a new login to light up.
+set -uo pipefail
+
+power_supply=${BATTERY_SAVER_POWER_SUPPLY:-/sys/class/power_supply}
+drm=${BATTERY_SAVER_DRM:-/sys/class/drm}
+state_dir=${BATTERY_SAVER_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-gaming-setup}
+rate=${BATTERY_SAVER_RATE:-60}
+brightness=${BATTERY_SAVER_BRIGHTNESS:-50}
+hyprctl_cmd=${BATTERY_SAVER_HYPRCTL:-hyprctl}
+brightnessctl_cmd=${BATTERY_SAVER_BRIGHTNESSCTL:-brightnessctl}
+notify_cmd=${BATTERY_SAVER_NOTIFY:-omarchy-notification-send}
+mode_file=$state_dir/battery-saver-mode
+brightness_file=$state_dir/battery-saver-brightness
+
+log() { printf 'battery-saver: %s\n' "$*"; }
+
+# On external power when any Mains supply is online. A machine with no Mains
+# supply at all (a desktop) counts as plugged in.
+on_ac() {
+  local supply seen=0
+  for supply in "$power_supply"/*; do
+    [[ -r $supply/type && $(<"$supply/type") == Mains ]] || continue
+    seen=1
+    [[ -r $supply/online && $(<"$supply/online") == 1 ]] && return 0
+  done
+  ((seen == 0))
+}
+
+# The laptop panel's name and the slowest mode at its current resolution that is
+# at least $rate Hz, as "eDP-1 2560x1600@60.00". Nothing when the panel has no
+# slower mode.
+battery_mode() {
+  "$hyprctl_cmd" -j monitors all 2>/dev/null | jq -r --argjson rate "$rate" '
+    [.[] | select(.name | test("^(eDP|LVDS|DSI)-"))][0] // empty
+    | . as $m
+    | [.availableModes[]
+       | capture("^(?<w>[0-9]+)x(?<h>[0-9]+)@(?<r>[0-9.]+)Hz$")
+       | select((.w | tonumber) == $m.width and (.h | tonumber) == $m.height)
+       | select((.r | tonumber) >= $rate - 0.5 and (.r | tonumber) < $m.refreshRate - 0.5)]
+    | sort_by(.r | tonumber) | first // empty
+    | "\($m.name) \(.w)x\(.h)@\(.r)"'
+}
+
+reload_hyprland() {
+  "$hyprctl_cmd" reload >/dev/null 2>&1 || log "hyprctl reload failed"
+}
+
+backlight_get() { "$brightnessctl_cmd" -c backlight -m 2>/dev/null | head -n1 | cut -d, -f3; }
+backlight_max() { "$brightnessctl_cmd" -c backlight -m 2>/dev/null | head -n1 | cut -d, -f5; }
+
+to_battery() {
+  local mode current max
+  mkdir -p "$state_dir"
+  mode=$(battery_mode)
+  if [[ -n $mode ]]; then
+    printf '%s\n' "$mode" >"$mode_file"
+    reload_hyprland
+    log "on battery: ${mode% *} at ${mode#* }"
+  fi
+  # Lower the brightness only, and remember both values: back on external
+  # power it is restored unless it was changed on battery.
+  if [[ ! -e $brightness_file ]] && current=$(backlight_get) && [[ $current =~ ^[0-9]+$ ]]; then
+    max=$(backlight_max)
+    if [[ $max =~ ^[0-9]+$ ]] && ((max > 0 && current * 100 > max * brightness)); then
+      "$brightnessctl_cmd" -q -c backlight set "${brightness}%" >/dev/null 2>&1 || true
+      printf '%s %s\n' "$current" "$(backlight_get)" >"$brightness_file"
+      log "on battery: brightness ${brightness}%"
+    fi
+  fi
+}
+
+to_ac() {
+  local saved lowered
+  if [[ -e $mode_file ]]; then
+    rm -f -- "$mode_file"
+    reload_hyprland
+    log "on external power: refresh rate restored"
+  fi
+  if [[ -e $brightness_file ]]; then
+    read -r saved lowered <"$brightness_file"
+    rm -f -- "$brightness_file"
+    if [[ $saved =~ ^[0-9]+$ && $(backlight_get) == "$lowered" ]]; then
+      "$brightnessctl_cmd" -q -c backlight set "$saved" >/dev/null 2>&1 || true
+      log "on external power: brightness restored"
+    fi
+  fi
+}
+
+apply() { if on_ac; then to_ac; else to_battery; fi; }
+
+# A monitor is connected to a GPU Hyprland was started without (see
+# 40-omarchy-gaming-igpu-only), so it stays dark until the next login.
+unused_monitor() {
+  [[ -n ${AQ_DRM_DEVICES:-} ]] || return 1
+  local status connector
+  for status in "$drm"/card*-*/status; do
+    [[ -r $status && $(<"$status") == connected ]] || continue
+    connector=${status%/status}; connector=${connector##*/}
+    [[ $connector =~ -(eDP|LVDS|DSI)- ]] && continue
+    [[ :$AQ_DRM_DEVICES: == *":/dev/dri/${connector%%-*}:"* ]] || return 0
+  done
+  return 1
+}
+
+warn_unused_monitor() {
+  "$notify_cmd" -g 󰍹 "Log out to use the new monitor" \
+    "This session started with the NVIDIA GPU off; its ports turn on at the next login." >/dev/null 2>&1 || true
+}
+
+watch() {
+  local line last="" now unused=0
+  apply
+  on_ac && last=ac || last=battery
+  # OnBattery changes come from UPower; monitor plugs come from udev.
+  {
+    gdbus monitor --system --dest org.freedesktop.UPower --object-path /org/freedesktop/UPower &
+    udevadm monitor --udev --subsystem-match=drm &
+    wait
+  } | while IFS= read -r line; do
+    case $line in
+      *OnBattery*)
+        on_ac && now=ac || now=battery
+        [[ $now == "$last" ]] && continue
+        last=$now
+        apply
+        ;;
+      *"(drm)"*)
+        unused_monitor && now=1 || now=0
+        ((now == 1 && unused == 0)) && warn_unused_monitor
+        unused=$now
+        ;;
+    esac
+  done
+}
+
+case ${1:-apply} in
+  apply) apply ;;
+  watch) watch ;;
+  *) echo "usage: $0 apply|watch" >&2; exit 2 ;;
+esac

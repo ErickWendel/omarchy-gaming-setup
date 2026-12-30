@@ -1,0 +1,43 @@
+# Managed by omarchy-gaming-setup (components/battery-saver). Read by UWSM
+# before Hyprland starts; move this file out of ~/.config/uwsm/env.d to undo.
+#
+# On a hybrid laptop Hyprland opens every GPU, so the NVIDIA GPU stays awake
+# (about 7-15 W) even though the laptop panel runs on the integrated GPU. When
+# nothing but the laptop panel is connected at login, start Hyprland on the
+# panel's GPU only so the NVIDIA GPU can power off. Games still run on it
+# through PRIME offload. Monitors on the NVIDIA GPU's ports (HDMI and the
+# DisplayPorts on the MSI Vector A16) need a new login to light up.
+#
+# Plain POSIX sh with no failing commands: an error here ends the login.
+
+omarchy_gaming_drm=${OMARCHY_GAMING_DRM_PATH:-/sys/class/drm}
+omarchy_gaming_panel_card=
+omarchy_gaming_external=
+omarchy_gaming_nvidia=
+
+for omarchy_gaming_status in "$omarchy_gaming_drm"/card*-*/status; do
+  [ -r "$omarchy_gaming_status" ] || continue
+  [ "$(cat "$omarchy_gaming_status" 2>/dev/null)" = connected ] || continue
+  omarchy_gaming_connector=${omarchy_gaming_status%/status}
+  omarchy_gaming_connector=${omarchy_gaming_connector##*/}
+  case $omarchy_gaming_connector in
+    card*-eDP-* | card*-LVDS-* | card*-DSI-*) omarchy_gaming_panel_card=${omarchy_gaming_connector%%-*} ;;
+    *) omarchy_gaming_external=1 ;;
+  esac
+done
+
+for omarchy_gaming_card in "$omarchy_gaming_drm"/card[0-9]*; do
+  case ${omarchy_gaming_card##*/} in *-*) continue ;; esac
+  [ "${omarchy_gaming_card##*/}" = "$omarchy_gaming_panel_card" ] && continue
+  case $(readlink "$omarchy_gaming_card/device/driver" 2>/dev/null) in
+    */nvidia) omarchy_gaming_nvidia=1 ;;
+  esac
+done
+
+if [ -z "${AQ_DRM_DEVICES:-}" ] && [ -n "$omarchy_gaming_panel_card" ] &&
+  [ -n "$omarchy_gaming_nvidia" ] && [ -z "$omarchy_gaming_external" ]; then
+  export AQ_DRM_DEVICES="/dev/dri/$omarchy_gaming_panel_card"
+fi
+
+unset omarchy_gaming_drm omarchy_gaming_panel_card omarchy_gaming_external omarchy_gaming_nvidia \
+  omarchy_gaming_status omarchy_gaming_connector omarchy_gaming_card
