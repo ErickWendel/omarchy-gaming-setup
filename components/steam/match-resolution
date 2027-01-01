@@ -10,6 +10,9 @@ between the 3440x1440 monitor and a 4K TV, so the game's saved resolution is
 rewritten to the focused Hyprland monitor before every launch. A game whose
 window rule sends it to one monitor uses that monitor, if it is connected.
 
+It also repairs FIFA 23's mod folders when the last session did not end
+normally; see ``repair_fifa_mods``.
+
 Any failure is reported and the game still starts unchanged.
 """
 
@@ -46,6 +49,8 @@ class GameConfig:
     has_wrapper: bool = False
 
 
+FIFA_APPID = "2610707543"
+
 GAMES = {
     "1551360": GameConfig(
         name="Forza Horizon 5",
@@ -76,7 +81,7 @@ GAMES = {
     # FIFA 23 starts through FIFA Mod Manager, whose profile has its own
     # resolution and is written into fifasetup.ini at launch, so all three
     # files change. d: is the shared Games folder in this prefix.
-    "2610707543": GameConfig(
+    FIFA_APPID: GameConfig(
         name="FIFA 23",
         prefix_path="dosdevices/d:/FIFA Mod Manager/FIFA Mod Manager.json",
         other_paths=(
@@ -176,11 +181,37 @@ def update_config(path: Path, game: GameConfig, width: int, height: int) -> bool
     return True
 
 
-def sync(environ=os.environ) -> None:
+def launched_appid(environ) -> str:
     compat = environ.get("STEAM_COMPAT_DATA_PATH")
     appid = environ.get("SteamAppId", "")
     if appid not in GAMES and compat:
         appid = Path(compat).name  # Steam sets SteamAppId=0 for shortcuts
+    return appid
+
+
+def repair_fifa_mods(environ=os.environ) -> None:
+    """Make FIFA Mod Manager reinstall the mods after an unclean exit.
+
+    While the game runs, the manager moves FIFAModData/Patch and Data into the
+    game folder, and a helper moves them back when the game closes. If both are
+    killed (shutdown, Steam's Stop button), the next launch deletes the moved
+    folders but still trusts FIFAModData/Mods.json, so it skips the install and
+    fails with "Could not find ... FIFAModData\\Patch\\Modding.FET" every time.
+    Without Mods.json it installs them again, which takes a few seconds.
+    """
+    compat = environ.get("STEAM_COMPAT_DATA_PATH")
+    if not compat or launched_appid(environ) != FIFA_APPID:
+        return
+    mod_data = Path(compat, "pfx/dosdevices/d:/FIFA 23/FIFAModData")
+    installed = mod_data / "Mods.json"
+    if installed.is_file() and not (mod_data / "Patch").is_dir():
+        os.replace(installed, mod_data / "Mods.json.stale")
+        log("FIFA 23: the last session did not end normally; the mods will be reinstalled")
+
+
+def sync(environ=os.environ) -> None:
+    compat = environ.get("STEAM_COMPAT_DATA_PATH")
+    appid = launched_appid(environ)
     game = GAMES.get(appid)
     if game is None:
         log(f"no resolution mapping for app {appid or 'unknown'}; launching unchanged")
@@ -214,6 +245,10 @@ def main(argv: list[str]) -> int:
         sync()
     except Exception as error:  # Never block the game launch.
         log(f"could not match resolution: {error}")
+    try:
+        repair_fifa_mods()
+    except Exception as error:
+        log(f"could not check FIFA 23's mods: {error}")
     os.execvp(argv[0], argv)
     return 127
 
