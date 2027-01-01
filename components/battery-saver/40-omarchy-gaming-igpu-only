@@ -5,8 +5,14 @@
 # (about 7-15 W) even though the laptop panel runs on the integrated GPU. When
 # nothing but the laptop panel is connected at login, start Hyprland on the
 # panel's GPU only so the NVIDIA GPU can power off. Games still run on it
-# through PRIME offload. Monitors on the NVIDIA GPU's ports (HDMI and the
-# DisplayPorts on the MSI Vector A16) need a new login to light up.
+# through PRIME offload.
+#
+# Hyprland also asks every EGL vendor for its devices, and NVIDIA's EGL library
+# then holds the GPU open, so Hyprland gets Mesa's EGL alone.
+# hypr/battery-saver.lua gives every other program both vendors back.
+#
+# Monitors on the NVIDIA GPU's ports (HDMI and the DisplayPorts on the MSI
+# Vector A16) need a new login to light up.
 #
 # Plain POSIX sh with no failing commands: an error here ends the login.
 
@@ -37,6 +43,10 @@ done
 if [ -z "${AQ_DRM_DEVICES:-}" ] && [ -n "$omarchy_gaming_panel_card" ] &&
   [ -n "$omarchy_gaming_nvidia" ] && [ -z "$omarchy_gaming_external" ]; then
   export AQ_DRM_DEVICES="/dev/dri/$omarchy_gaming_panel_card"
+  if [ -z "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ] && [ -r /usr/share/glvnd/egl_vendor.d/50_mesa.json ]; then
+    export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+    export OMARCHY_GAMING_EGL_MESA_ONLY=1
+  fi
 fi
 
 unset omarchy_gaming_drm omarchy_gaming_panel_card omarchy_gaming_external omarchy_gaming_nvidia \

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Battery saver watcher: apply|watch.
 #
-# On battery the laptop screen drops to 60 Hz and its brightness is capped;
-# back on external power both return. The refresh rate is applied by
+# On battery the laptop screen drops to 60 Hz, its brightness is capped and
+# the MSI EC profile goes to Battery; back on external power all three return. The refresh rate is applied by
 # ~/.config/hypr/battery-saver.lua, which reads the mode written here, so a
 # config reload (an edit, the monitor panel) keeps 60 Hz instead of putting the
 # panel's saved 240 Hz back.
@@ -21,6 +21,10 @@ brightnessctl_cmd=${BATTERY_SAVER_BRIGHTNESSCTL:-brightnessctl}
 notify_cmd=${BATTERY_SAVER_NOTIFY:-omarchy-notification-send}
 mode_file=$state_dir/battery-saver-mode
 brightness_file=$state_dir/battery-saver-brightness
+profile_file=$state_dir/battery-saver-msi-profile
+msi_ec=${BATTERY_SAVER_MSI_EC:-/sys/devices/platform/msi-ec}
+msi_helper=${BATTERY_SAVER_MSI_HELPER:-/usr/local/bin/msi-ec-control}
+sudo_cmd=${BATTERY_SAVER_SUDO-sudo -n}
 
 log() { printf 'battery-saver: %s\n' "$*"; }
 
@@ -58,6 +62,26 @@ reload_hyprland() {
 backlight_get() { "$brightnessctl_cmd" -c backlight -m 2>/dev/null | head -n1 | cut -d, -f3; }
 backlight_max() { "$brightnessctl_cmd" -c backlight -m 2>/dev/null | head -n1 | cut -d, -f5; }
 
+# The MSI Control widget's profile (erickwendel.msi-control), from msi-ec's
+# shift and fan modes. Its helper is the only thing allowed to change them.
+msi_profile() {
+  local shift fan
+  shift=$(cat "$msi_ec/shift_mode" 2>/dev/null) fan=$(cat "$msi_ec/fan_mode" 2>/dev/null)
+  case $shift/$fan in
+    turbo/auto) echo performance ;;
+    comfort/auto) echo balanced ;;
+    comfort/silent) echo silent ;;
+    eco/auto) echo battery ;;
+    *) echo custom ;;
+  esac
+}
+
+set_msi_profile() {
+  [[ -d $msi_ec && -x $msi_helper ]] || return 1
+  $sudo_cmd "$msi_helper" profile "$1" >/dev/null 2>&1 || { log "cannot set the MSI profile to $1"; return 1; }
+  log "MSI profile: $1"
+}
+
 to_battery() {
   local mode current max
   mkdir -p "$state_dir"
@@ -66,6 +90,12 @@ to_battery() {
     printf '%s\n' "$mode" >"$mode_file"
     reload_hyprland
     log "on battery: ${mode% *} at ${mode#* }"
+  fi
+  # The EC keeps its profile across reboots and unplugs, so Performance
+  # stayed on with the charger out. Remember it once per unplug.
+  local profile
+  if [[ -d $msi_ec && ! -e $profile_file ]] && profile=$(msi_profile) && [[ $profile =~ ^(performance|balanced|silent)$ ]]; then
+    set_msi_profile battery && printf '%s\n' "$profile" >"$profile_file"
   fi
   # Lower the brightness only, and remember both values: back on external
   # power it is restored unless it was changed on battery.
@@ -85,6 +115,15 @@ to_ac() {
     rm -f -- "$mode_file"
     reload_hyprland
     log "on external power: refresh rate restored"
+  fi
+  # Restore the profile from before the unplug, unless another one was
+  # picked on battery.
+  if [[ -e $profile_file ]]; then
+    saved=$(<"$profile_file")
+    rm -f -- "$profile_file"
+    if [[ $(msi_profile) == battery && $saved =~ ^(performance|balanced|silent)$ ]]; then
+      set_msi_profile "$saved"
+    fi
   fi
   if [[ -e $brightness_file ]]; then
     read -r saved lowered <"$brightness_file"
