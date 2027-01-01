@@ -142,6 +142,43 @@ class CyberpunkConfigTests(unittest.TestCase):
             self.assertFalse(MATCH.update_config(path, CYBERPUNK, 1920, 1080))
 
 
+class FifaModRepairTests(unittest.TestCase):
+    def run_repair(self, root, *folders, appid="2610707543"):
+        compat = Path(root, appid)
+        mod_data = compat / "pfx/dosdevices/d:/FIFA 23/FIFAModData"
+        mod_data.mkdir(parents=True)
+        (mod_data / "Mods.json").write_text("{}")
+        for folder in folders:
+            (mod_data / folder).mkdir()
+        env = {"SteamAppId": "0", "STEAM_COMPAT_DATA_PATH": str(compat)}
+        with mock.patch.object(MATCH, "log"):
+            MATCH.repair_fifa_mods(env)
+        return mod_data
+
+    def test_stale_mod_list_is_set_aside(self):
+        with tempfile.TemporaryDirectory() as root:
+            mod_data = self.run_repair(root)
+            self.assertFalse((mod_data / "Mods.json").exists())
+            self.assertTrue((mod_data / "Mods.json.stale").exists())
+
+    def test_installed_mods_are_kept(self):
+        with tempfile.TemporaryDirectory() as root:
+            mod_data = self.run_repair(root, "Patch", "Data")
+            self.assertTrue((mod_data / "Mods.json").exists())
+
+    def test_other_games_are_ignored(self):
+        with tempfile.TemporaryDirectory() as root:
+            mod_data = self.run_repair(root, appid="1551360")
+            self.assertTrue((mod_data / "Mods.json").exists())
+
+    def test_launch_continues_when_repair_fails(self):
+        with mock.patch.object(MATCH, "sync"), mock.patch.object(MATCH, "log"), \
+             mock.patch.object(MATCH, "repair_fifa_mods", side_effect=OSError("boom")), \
+             mock.patch.object(MATCH.os, "execvp") as execvp:
+            MATCH.main(["game"])
+        execvp.assert_called_once_with("game", ["game"])
+
+
 FIFA = MATCH.GAMES["2610707543"]
 FIFA_FILES = {
     FIFA.prefix_path: '{\r\n  "ResolutionHeight": 1440,\r\n  "ResolutionWidth": 3440,\r\n  "FullScreen": true\r\n}',
