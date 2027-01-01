@@ -25,7 +25,11 @@ battery):
    and lowers the brightness to 50% if it is higher. Back on external power it
    removes the file, reloads Hyprland so the monitor panel's saved mode (240 Hz)
    applies again, and restores the brightness. The brightness is restored only
-   if it wasn't changed while on battery.
+   if it wasn't changed while on battery. It also switches the MSI EC profile
+   to Battery (`eco`) through the MSI Control widget's helper
+   (`sudo -n /usr/local/bin/msi-ec-control`). The EC keeps its profile across
+   reboots, so Performance stayed on with the charger out. The previous profile
+   is restored on external power, unless you picked another one on battery.
 2. **`~/.config/hypr/battery-saver.lua`**, loaded after Omarchy's monitor
    settings. It applies the mode from that file, but only while on battery. A
    config reload or the monitor panel would otherwise put 240 Hz back, and a
@@ -34,9 +38,22 @@ battery):
 3. **`~/.config/uwsm/env.d/40-omarchy-gaming-igpu-only`**, read when you log
    in. If the laptop panel is the only display connected and another GPU uses
    the `nvidia` driver, it sets `AQ_DRM_DEVICES=/dev/dri/cardN` to the panel's
-   GPU. Hyprland then never opens the NVIDIA GPU, and the driver puts it in
-   D3cold. Games still render on it: PRIME offload and `MESA_VK_DEVICE_SELECT`
-   (see `omarchy-pcsx2`) use its render node, which Hyprland doesn't need.
+   GPU. It also gives Hyprland only Mesa's EGL
+   (`__EGL_VENDOR_LIBRARY_FILENAMES`): with `AQ_DRM_DEVICES` alone, Hyprland still
+   loaded `libEGL_nvidia` while listing EGL devices, and that held
+   `/dev/nvidia0` open, so the GPU stayed `active`. `battery-saver.lua` gives
+   every program Hyprland starts both EGL vendors back, and removes the
+   restriction from systemd's environment for `uwsm-app` launches. With nothing
+   holding the NVIDIA GPU open, the driver can put it in D3cold. Games still
+   render on it: PRIME offload and `MESA_VK_DEVICE_SELECT` (see
+   `omarchy-pcsx2`) use its render node, which Hyprland doesn't need.
+
+## The MSI Control widget
+
+The `erickwendel.msi-control` bar widget used to run `nvidia-smi` every 5
+seconds for its power reading, and that woke the NVIDIA GPU every time. It now
+reads the driver's runtime status first and reports 0 W without calling
+`nvidia-smi` while the GPU is asleep.
 
 ## External monitors
 

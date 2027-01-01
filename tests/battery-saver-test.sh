@@ -39,6 +39,16 @@ EOF
 chmod +x "$root/bin/"*
 export BATTERY_SAVER_POWER_SUPPLY="$root/ps" BATTERY_SAVER_STATE_DIR="$root/state"
 export BATTERY_SAVER_HYPRCTL="$root/bin/hyprctl" BATTERY_SAVER_BRIGHTNESSCTL="$root/bin/brightnessctl"
+# msi-ec and the MSI Control helper (run without sudo here).
+ec="$root/msi-ec"; mkdir -p "$ec"; echo turbo >"$ec/shift_mode"; echo auto >"$ec/fan_mode"
+cat >"$root/bin/msi-ec-control" <<EOF
+#!/bin/bash
+echo "helper \$*" >>"$log"
+case \$2 in performance) s=turbo f=auto ;; balanced) s=comfort f=auto ;; silent) s=comfort f=silent ;; battery) s=eco f=auto ;; esac
+echo \$s >"$ec/shift_mode"; echo \$f >"$ec/fan_mode"
+EOF
+chmod +x "$root/bin/msi-ec-control"
+export BATTERY_SAVER_MSI_EC="$ec" BATTERY_SAVER_MSI_HELPER="$root/bin/msi-ec-control" BATTERY_SAVER_SUDO=
 watcher="$dir/battery-saver"
 mode_file="$root/state/battery-saver-mode"
 
@@ -52,6 +62,7 @@ plug 0
 [[ $(<"$mode_file") == "eDP-2 2560x1600@60.00" ]] || fail "wrong battery mode: $(cat "$mode_file")"
 grep -Fxq "hyprctl reload" "$log" || fail "Hyprland not reloaded on battery"
 [[ $(<"$root/level") == 32767 ]] || fail "brightness not capped"
+[[ $(<"$ec/shift_mode") == eco ]] || fail "MSI profile not switched to Battery"
 
 # The user raises the brightness on battery: a second apply leaves it, and
 # back on external power it is not overwritten.
@@ -64,6 +75,14 @@ plug 1
 [[ ! -e $mode_file ]] || fail "mode kept on external power"
 grep -Fxq "hyprctl reload" "$log" || fail "Hyprland not reloaded on external power"
 [[ $(<"$root/level") == 60000 ]] || fail "brightness the user set on battery was overwritten"
+[[ $(<"$ec/shift_mode") == turbo ]] || fail "Performance not restored on external power"
+
+# A profile picked on battery is kept on external power.
+plug 0; "$watcher" apply >/dev/null
+"$root/bin/msi-ec-control" profile silent
+plug 1; "$watcher" apply >/dev/null
+[[ $(<"$ec/fan_mode") == silent ]] || fail "profile picked on battery was overwritten"
+"$root/bin/msi-ec-control" profile performance
 
 # Untouched on battery: the brightness comes back.
 plug 0; "$watcher" apply >/dev/null
@@ -91,15 +110,20 @@ make_drm() {
     fi
   done
 }
-env_value() { env -u AQ_DRM_DEVICES OMARCHY_GAMING_DRM_PATH="$root/drm" sh -c ". '$dir/40-omarchy-gaming-igpu-only'; echo \"\${AQ_DRM_DEVICES:-}\"; set | grep -c '^omarchy_gaming_' || true"; }
+env_value() { env -u AQ_DRM_DEVICES -u __EGL_VENDOR_LIBRARY_FILENAMES OMARCHY_GAMING_DRM_PATH="$root/drm" sh -c ". '$dir/40-omarchy-gaming-igpu-only'; echo \"\${AQ_DRM_DEVICES:-}\"; set | grep -c '^omarchy_gaming_' || true; echo \"\${__EGL_VENDOR_LIBRARY_FILENAMES:-}\""; }
 
 make_drm card2 amdgpu card1 nvidia card2-eDP-2 connected card1-HDMI-A-1 disconnected card2-DP-3 disconnected
 out=$(env_value)
 [[ $(sed -n 1p <<<"$out") == /dev/dri/card2 ]] || fail "panel-only login did not pick card2: $out"
 [[ $(sed -n 2p <<<"$out") == 0 ]] || fail "env file leaked its variables"
+if [[ -r /usr/share/glvnd/egl_vendor.d/50_mesa.json ]]; then
+  [[ $(sed -n 3p <<<"$out") == */50_mesa.json ]] || fail "Hyprland not limited to Mesa's EGL"
+fi
 
 make_drm card2 amdgpu card1 nvidia card2-eDP-2 connected card1-HDMI-A-1 connected
-[[ -z $(env_value | sed -n 1p) ]] || fail "set with an HDMI monitor connected"
+out=$(env_value)
+[[ -z $(sed -n 1p <<<"$out") ]] || fail "set with an HDMI monitor connected"
+[[ -z $(sed -n 3p <<<"$out") ]] || fail "EGL limited with an HDMI monitor connected"
 
 make_drm card2 amdgpu card1 nvidia card2-eDP-2 connected card2-DP-3 connected
 [[ -z $(env_value | sed -n 1p) ]] || fail "set with a USB-C monitor connected"

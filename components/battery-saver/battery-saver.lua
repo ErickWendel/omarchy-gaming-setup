@@ -52,6 +52,35 @@ local function battery_rule()
   return { output = output, mode = mode }
 end
 
+-- At logins without an external monitor, 40-omarchy-gaming-igpu-only gives
+-- Hyprland Mesa's EGL alone so NVIDIA's EGL library doesn't hold the NVIDIA GPU
+-- awake. Programs started from here get every EGL vendor back, so a game sent to
+-- the NVIDIA GPU with prime-run still finds it: directly started ones through
+-- Hyprland's environment, uwsm-app ones through systemd's.
+local function restore_egl_vendors()
+  if os.getenv("OMARCHY_GAMING_EGL_MESA_ONLY") ~= "1" then
+    return
+  end
+  local listing = io.popen("ls /etc/glvnd/egl_vendor.d/*.json /usr/share/glvnd/egl_vendor.d/*.json 2>/dev/null")
+  if not listing then
+    return
+  end
+  local files = {}
+  for file in listing:lines() do
+    files[#files + 1] = file
+  end
+  listing:close()
+  if #files > 0 then
+    hl.env("__EGL_VENDOR_LIBRARY_FILENAMES", table.concat(files, ":"))
+  end
+  if not _G.omarchy_gaming_egl_restored then
+    _G.omarchy_gaming_egl_restored = true
+    hl.exec_cmd("systemctl --user unset-environment __EGL_VENDOR_LIBRARY_FILENAMES OMARCHY_GAMING_EGL_MESA_ONLY")
+  end
+end
+
+restore_egl_vendors()
+
 local function apply(only)
   local rule = battery_rule()
   if rule and (not only or only == rule.output) then
